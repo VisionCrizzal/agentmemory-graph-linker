@@ -1,5 +1,6 @@
 import test from "node:test";
 import assert from "node:assert/strict";
+import fs from "node:fs";
 import path from "node:path";
 import os from "node:os";
 import { execFile } from "node:child_process";
@@ -9,6 +10,10 @@ import { fileURLToPath } from "node:url";
 import {
   VERSION,
   USAGE_TEXT,
+  INVENTORY_POSTINGS,
+  token,
+  recordKey,
+  rootKey,
   normalizeSoftHyphens,
   normalizeUnicodeGraphKey,
   isTransientScratchNode,
@@ -17,6 +22,13 @@ import {
   buildDeduplicationPlan,
   classifyNodeDomain,
   determineSemanticRelation,
+  applyDistContentPatches,
+  inspectAndHealLogs,
+  compactGraveyardFile,
+  restoreGraveyardEntries,
+  reclaimDeadRetrievalAndOrphanKeys,
+  createApplyRetrievalRecord,
+  listGraveyardArchivePaths,
   evaluateVerifyInvariants,
   runVerifyJson,
   parseFlagString,
@@ -142,8 +154,9 @@ test("classifyNodeDomain and determineSemanticRelation classify domains and rela
   );
 });
 
-test("evaluateVerifyInvariants and runVerifyJson enforce non-destructive v4.1 verification gates", async () => {
-  assert.equal(VERSION, "4.1");
+test("evaluateVerifyInvariants and runVerifyJson enforce non-destructive v4.3 verification gates", async () => {
+  assert.equal(VERSION, "4.3");
+  // Backward-compatible fallback when budgetExhausted is omitted
   assert.equal(
     evaluateVerifyInvariants(
       { unlinkedCount: 0, globalDeg0Count: 0, incompleteRecords: 0, auditReducible: 0, truncated: true },
@@ -154,6 +167,37 @@ test("evaluateVerifyInvariants and runVerifyJson enforce non-destructive v4.1 ve
   assert.equal(
     evaluateVerifyInvariants(
       { unlinkedCount: 0, globalDeg0Count: 0, incompleteRecords: 0, auditReducible: 0, truncated: true },
+      true
+    ).verified,
+    false
+  );
+  // v4.3 separation: pageTruncated (500-node cursor) passes strict if budgetExhausted is false
+  const pagedWithinBudget = evaluateVerifyInvariants(
+    {
+      unlinkedCount: 0,
+      globalDeg0Count: 0,
+      incompleteRecords: 0,
+      auditReducible: 0,
+      truncated: true,
+      budgetExhausted: false
+    },
+    true
+  );
+  assert.equal(pagedWithinBudget.verified, true);
+  assert.equal(pagedWithinBudget.checks.untruncated, false);
+  assert.equal(pagedWithinBudget.checks.budgetWithinLimit, true);
+  assert.equal(pagedWithinBudget.checks.strictBudgetOk, true);
+
+  assert.equal(
+    evaluateVerifyInvariants(
+      {
+        unlinkedCount: 0,
+        globalDeg0Count: 0,
+        incompleteRecords: 0,
+        auditReducible: 0,
+        truncated: false,
+        budgetExhausted: true
+      },
       true
     ).verified,
     false
@@ -180,7 +224,7 @@ test("evaluateVerifyInvariants and runVerifyJson enforce non-destructive v4.1 ve
       return [];
     }
   };
-  const makeMockFetch = (indexPayload) => async (url) => {
+  const makeMockFetch = (indexPayload, queryOverrides = {}) => async (url) => {
     if (url.endsWith("/agentmemory/graph/query")) {
       return {
         ok: true,
@@ -190,7 +234,8 @@ test("evaluateVerifyInvariants and runVerifyJson enforce non-destructive v4.1 ve
             edges: mockEdges,
             totalNodes: 2,
             totalEdges: 1,
-            truncated: false
+            truncated: false,
+            ...queryOverrides
           };
         }
       };
@@ -214,34 +259,37 @@ test("evaluateVerifyInvariants and runVerifyJson enforce non-destructive v4.1 ve
     throw new Error(`Unexpected fetch URL: ${url}`);
   };
 
-  for (const indexPayload of [
-    { ready: true, state: "ready", coverage: "complete", incompleteRecords: 0 },
-    { ready: true, state: "ready", control: { incompleteRecords: 0 } }
+  for (const [indexPayload, queryOverrides] of [
+    [{ ready: true, state: "ready", coverage: "complete", incompleteRecords: 0 }, { truncated: false }],
+    [{ ready: true, state: "ready", control: { incompleteRecords: 0 } }, { totalNodes: 600, truncated: true }]
   ]) {
     const report = await runVerifyJson(
       {
         engine: mockEngine,
         secret: "mock-secret",
         baseUrl: "http://mock.local",
-        fetchImpl: makeMockFetch(indexPayload),
+        fetchImpl: makeMockFetch(indexPayload, queryOverrides),
         maintenanceLockPath: path.join(os.tmpdir(), "nonexistent-lock-file.lock")
       },
       { strict: true }
     );
 
     assert.equal(report.status, "verified");
-    assert.equal(report.version, "4.1");
+    assert.equal(report.version, "4.3");
     assert.equal(report.invariants.unlinkedCount, 0);
     assert.equal(report.invariants.globalDeg0Count, 0);
     assert.equal(report.invariants.incompleteRecords, 0);
     assert.equal(report.invariants.auditReducible, 0);
-    assert.equal(report.invariants.truncated, false);
+    assert.equal(report.invariants.pageTruncated, Boolean(queryOverrides.truncated));
+    assert.equal(report.invariants.budgetExhausted, false);
+    assert.ok(report.invariants.estimatedReads <= report.invariants.maxReads);
     assert.equal(report.checks.indexComplete, true);
+    assert.equal(report.checks.budgetWithinLimit, true);
     assert.equal(report.checks.strictBudgetOk, true);
   }
 });
 
-test("CLI --help prints v4.1 usage and unknown flags exit non-zero without touching live DB", async () => {
+test("CLI --help prints v4.3 usage and unknown flags exit non-zero without touching live DB", async () => {
   const isolatedDataDir = path.join(os.tmpdir(), `agm-isolated-${process.pid}`);
   const isolatedEnv = {
     ...process.env,
@@ -252,10 +300,13 @@ test("CLI --help prints v4.1 usage and unknown flags exit non-zero without touch
   const { stdout } = await execFileAsync(process.execPath, [GRAPH_LINKER_PATH, "--help"], {
     env: isolatedEnv
   });
-  assert.match(stdout, /AgentMemory Graph Linker v4\.1/);
+  assert.match(stdout, /AgentMemory Graph Linker v4\.3/);
   assert.match(stdout, /--verify-json/);
   assert.match(stdout, /--simulate-budget/);
   assert.match(stdout, /--compact-edges/);
+  assert.match(stdout, /--global/);
+  assert.match(stdout, /--reclaim-dead/);
+  assert.match(stdout, /--graveyard-compact/);
   assert.match(stdout, /--suggest-merges/);
   assert.match(stdout, /--auto-safe/);
   assert.match(stdout, /--merge-plan/);
@@ -273,13 +324,13 @@ test("CLI --help prints v4.1 usage and unknown flags exit non-zero without touch
     (err) => {
       assert.notEqual(err.code, 0);
       assert.match(err.stderr, /Unknown flag: --not-a-valid-flag/);
-      assert.match(err.stderr, /AgentMemory Graph Linker v4\.1/);
+      assert.match(err.stderr, /AgentMemory Graph Linker v4\.3/);
       return true;
     }
   );
 });
 
-test("v4.1 CLI helpers parse flag values in any order and filter SDK OTel stdout chatter", () => {
+test("v4.3 CLI helpers parse flag values in any order and filter SDK OTel stdout chatter", () => {
   const argv = ["--apply-and-compact", "--target-reads", "3700", "--merges", "m.json", "--auto-safe", "bundle.json"];
   assert.equal(parseFlagString(argv, "--merges"), "m.json");
   assert.equal(parseFlagString(argv, "--links"), null);
@@ -311,4 +362,372 @@ test("v4.1 CLI helpers parse flag values in any order and filter SDK OTel stdout
   }
 
   assert.deepEqual(captured, [["log", '{"ok":true}']]);
+});
+
+test("v4.3 applyDistContentPatches patches all 10 0.9.33 anchors, upgrades v4.1 lock guards, and is idempotent", () => {
+  const rawDistSnippet = [
+    "const reader = createGraphIndexReader(state, { maxReads: 2048, maxBytes: 4 * 1024 * 1024 });",
+    'function parseAttrs(raw) {\n\tconst attrs = {};\n\tconst attrRegex = /([A-Za-z_][\\w:-]*)="([^"]*)"/g;\n\tlet m;\n\twhile ((m = attrRegex.exec(raw)) !== null) attrs[m[1]] = m[2];\n\treturn attrs;\n}',
+    "function parseTemporalGraphXml(xml, observationIds) {",
+    "\tconst nodes = [];",
+    "\tconst edges = [];",
+    "\tconst now = (/* @__PURE__ */ new Date()).toISOString();",
+    '\tconst entityRegex = /<entity\\s+type="([^"]+)"\\s+name="([^"]+)"[^>]*>([\\s\\S]*?)<\\/entity>/g;',
+    "\tlet match;",
+    "\twhile ((match = entityRegex.exec(xml)) !== null) {",
+    "\t\tconst type = match[1];",
+    "\t\tconst name = match[2];",
+    "\t\tconst propsBlock = match[3];",
+    "\t\tconst properties = {};",
+    "\t\tconst aliases = [];",
+    '\t\tconst propRegex = /<property\\s+key="([^"]+)">([^<]*)<\\/property>/g;',
+    "\t\tlet propMatch;",
+    "\t\twhile ((propMatch = propRegex.exec(propsBlock)) !== null) properties[propMatch[1]] = propMatch[2];",
+    '\t\tconst aliasRegex = /<alias>([^<]+)<\\/alias>/g;',
+    "\t\twhile ((propMatch = aliasRegex.exec(propsBlock)) !== null) aliases.push(propMatch[1]);",
+    "\t}",
+    '\tconst relRegex = /<relationship\\s+type="([^"]+)"\\s+source="([^"]+)"\\s+target="([^"]+)"\\s+weight="([^"]+)"(?:\\s+valid_from="([^"]*)")?(?:\\s+valid_to="([^"]*)")?[^>]*>([\\s\\S]*?)<\\/relationship>/g;',
+    "\twhile ((match = relRegex.exec(xml)) !== null) {",
+    "\t\tconst type = match[1];",
+    "\t\tconst sourceName = match[2];",
+    "\t\tconst targetName = match[3];",
+    "\t}",
+    "}",
+    "const MAX_HEURISTIC_EDGES_PER_OBS = 12;",
+    "const nodeFor = (type, name, obsId) => {\n\t\tconst trimmed = name.trim();\n\t\tif (!trimmed) return null;",
+    "\t\tfor (let i = 0; i + 1 < fileNodes.length; i++) link(fileNodes[i], fileNodes[i + 1]);\n\t}\n\treturn {\n\t\tnodes,\n\t\tedges\n\t};",
+    '\tsdk.registerFunction("mem::graph-extract", async (data) => {\n\t\tconst kv = await pinGraphState(state);\n\t\tif (!data.observations || data.observations.length === 0) return {\n\t\t\tsuccess: false,\n\t\t\terror: "No observations provided"\n\t\t};',
+    '\t\t\t\tconst parsed = parseGraphXml(await provider.compress(GRAPH_EXTRACTION_SYSTEM, prompt), obsIds);\n\t\t\t\tnodes = nodes.concat(parsed.nodes);\n\t\t\t\tedges = edges.concat(parsed.edges);',
+    '\t\t\tawait recordAudit(kv, "observe", "mem::graph-extract", obsIds, {\n\t\t\t\tnodesExtracted: nodes.length,\n\t\t\t\tedgesExtracted: edges.length\n\t\t\t});',
+    '\t\ttry {\n\t\t\tconst compressed = (await kv.list(KV.observations(data.sessionId))).filter((o) => o.title);\n\t\t\tif (compressed.length > 0) fireVoid("mem::graph-extract", { observations: compressed });\n\t\t} catch (err) {'
+  ].join("\n");
+
+  const first = applyDistContentPatches(rawDistSnippet);
+  assert.equal(first.changed, true);
+  for (const [k, st] of Object.entries(first.filePatches)) {
+    assert.notEqual(st, "pattern_not_found", `expected patch ${k} to match`);
+    assert.notEqual(st, "already_patched", `expected fresh patch on ${k}`);
+  }
+  assert.match(first.content, /MAX_HEURISTIC_EDGES_PER_OBS = 4;/);
+  assert.match(first.content, /obsIds\.slice\(-32\)/);
+  assert.match(first.content, /const decodeTemporalXml = \(raw\) =>/);
+  assert.match(first.content, /const homeLockFile = join\(homedir\(\), "\.agentmemory", "maintenance\.lock"\);/);
+
+  const second = applyDistContentPatches(first.content);
+  assert.equal(second.changed, false);
+  for (const [k, st] of Object.entries(second.filePatches)) {
+    assert.equal(st, "already_patched", `expected idempotent status on ${k}`);
+  }
+
+  const v41Locked = [
+    '\t\tconst isDirectXml = data.observations.some((o) => o && o.title === "DIRECT_GRAPH_XML");',
+    '\t\tconst lockFile = join(process.env["AGENTMEMORY_DATA_DIR"] || join(homedir(), ".agentmemory"), "maintenance.lock");',
+    '\t\tif (!isDirectXml && existsSync(lockFile)) return { success: true, nodesAdded: 0, edgesAdded: 0, skipped: "maintenance_locked" };',
+    "\t\ttry {",
+    '\t\t\tconst lockFile = join(process.env["AGENTMEMORY_DATA_DIR"] || join(homedir(), ".agentmemory"), "maintenance.lock");',
+    "\t\t\tif (!existsSync(lockFile)) {",
+    '\t\t\t\tconst gmKey = "graph_wm:" + data.sessionId;'
+  ].join("\n");
+  const upgraded = applyDistContentPatches(v41Locked);
+  assert.equal(upgraded.changed, true);
+  assert.equal(upgraded.filePatches.graphExtractLockGuard, "upgraded_graph_extract_lock_dual_path");
+  assert.equal(upgraded.filePatches.sessionStoppedWatermark, "upgraded_session_stopped_watermark_dual_path");
+});
+
+test("v4.3 createApplyRetrievalRecord deletes record:* and empty non-inventory roots while preserving inventory roots", async () => {
+  const dataStore = new Map();
+  const ctrlStore = new Map();
+  const ops = [];
+
+  const apply = createApplyRetrievalRecord({
+    kvGet: async (bucket, key) =>
+      bucket === "mem:graph:retrieval-data" ? dataStore.get(key) ?? null : ctrlStore.get(key) ?? null,
+    kvSet: async (bucket, key, val) => {
+      ops.push(["set", bucket, key]);
+      if (bucket === "mem:graph:retrieval-data") dataStore.set(key, structuredClone(val));
+      else ctrlStore.set(key, structuredClone(val));
+    },
+    kvDelete: async (bucket, key) => {
+      ops.push(["del", bucket, key]);
+      if (bucket === "mem:graph:retrieval-data") dataStore.delete(key);
+      else ctrlStore.delete(key);
+    }
+  });
+
+  const buildId = "b_test";
+  const initialControl = {
+    buildId,
+    revision: 0,
+    nodes: 0,
+    edges: 0,
+    historyEdges: 0,
+    incompleteRecords: 0,
+    nodesByType: {},
+    edgesByType: {}
+  };
+
+  const nodeObj = {
+    id: "gn_del_1",
+    type: "concept",
+    name: "ZxQ",
+    properties: {},
+    sourceObservationIds: [],
+    createdAt: "2026-11-24T00:00:00Z"
+  };
+
+  const { next: ctrlAfterInsert } = await apply(initialControl, "node", "gn_del_1", nodeObj);
+  const recKey = recordKey(buildId, "node", "gn_del_1");
+  const invRootKey = rootKey(buildId, token("nodes", ""));
+  const nameRootKey = rootKey(buildId, token("name", "ZxQ"));
+  assert.ok(dataStore.has(recKey));
+  assert.equal(dataStore.get(invRootKey)?.count, 1);
+  assert.equal(dataStore.get(nameRootKey)?.count, 1);
+
+  await apply(ctrlAfterInsert, "node", "gn_del_1", null);
+  assert.equal(dataStore.has(recKey), false, "deleted record must not leave a tombstone");
+  assert.equal(dataStore.has(nameRootKey), false, "empty non-inventory root must be deleted");
+  assert.deepEqual(dataStore.get(invRootKey), { head: null, count: 0 });
+  assert.ok(ops.some(([op, b, k]) => op === "del" && b === "mem:graph:retrieval-data" && k === recKey));
+});
+
+test("v4.3 reclaimDeadRetrievalAndOrphanKeys cleans graveyard + verified .bin tombstones/roots + orphans safely", async () => {
+  const buildId = "b_reclaim";
+  const invPosting = Array.from(INVENTORY_POSTINGS)[0];
+  const invRootKey = rootKey(buildId, invPosting);
+  const deadGraveRecKey = recordKey(buildId, "node", "gn_dead_grave");
+  const deadBinEdgeKey = recordKey(buildId, "edge", "ge_dead_bin");
+  const deadEmptyRootKey = rootKey(buildId, "dead_posting_123");
+  const nowActiveRootKey = rootKey(buildId, "revived_posting_456");
+
+  const retrievalData = new Map([
+    [deadGraveRecKey, { row: null, postings: [] }],
+    [deadBinEdgeKey, { row: null, postings: [] }],
+    [deadEmptyRootKey, { head: null, count: 0 }],
+    // In live KV this root became active again, even though stale .bin had count=0 -> must NOT delete
+    [nowActiveRootKey, { head: "entry_1", count: 1 }],
+    [invRootKey, { head: null, count: 0 }]
+  ]);
+  const nodeDegrees = new Map([
+    ["gn_live", 1],
+    ["gn_orphan_deg", 2]
+  ]);
+  const nameIndex = new Map([
+    ["concept|LiveNode", "gn_live"],
+    ["concept|OrphanName", "gn_dead"]
+  ]);
+  const edgeKeys = new Map([
+    ["gn_live|gn_live|uses", "ge_live"],
+    ["gn_live|gn_dead|uses", "ge_dead"]
+  ]);
+
+  const engine = {
+    async kvList(bucket) {
+      if (bucket === "mem:graph:nodes") return [{ id: "gn_live", type: "concept", name: "LiveNode" }];
+      if (bucket === "mem:graph:edges") {
+        return [{ id: "ge_live", sourceNodeId: "gn_live", targetNodeId: "gn_live", type: "uses", isLatest: true }];
+      }
+      return [];
+    },
+    async kvListKeys(bucket) {
+      if (bucket === "mem:graph:node-degree") return Array.from(nodeDegrees.keys());
+      if (bucket === "mem:graph:name-index") return Array.from(nameIndex.keys());
+      if (bucket === "mem:graph:edge-key") return Array.from(edgeKeys.keys());
+      if (bucket === "mem:graph:retrieval-data") {
+        throw new Error("payload_too_large: 102MB exceeds 64MiB");
+      }
+      return [];
+    },
+    async kvGet(bucket, key) {
+      if (bucket === "mem:graph:retrieval-control") return { buildId };
+      if (bucket === "mem:graph:retrieval-data") return retrievalData.get(key) ?? null;
+      return null;
+    },
+    async kvDelete(bucket, key) {
+      if (bucket === "mem:graph:retrieval-data") retrievalData.delete(key);
+      if (bucket === "mem:graph:node-degree") nodeDegrees.delete(key);
+      if (bucket === "mem:graph:name-index") nameIndex.delete(key);
+      if (bucket === "mem:graph:edge-key") edgeKeys.delete(key);
+    }
+  };
+
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "agm-reclaim-test-"));
+  const graveyardPath = path.join(tmpDir, "graveyard.jsonl");
+  const binPath = path.join(tmpDir, "mem%3Agraph%3Aretrieval-data.bin");
+  try {
+    fs.writeFileSync(
+      graveyardPath,
+      JSON.stringify({ kind: "node", node: { id: "gn_dead_grave", type: "concept", name: "DeadGrave", sourceObservationIds: [] } }) + "\n"
+    );
+    const staleSnapshot = {
+      [deadBinEdgeKey]: { row: null, postings: [] },
+      [deadEmptyRootKey]: { head: null, count: 0 },
+      [nowActiveRootKey]: { head: null, count: 0 },
+      [invRootKey]: { head: null, count: 0 }
+    };
+    const binBuf = Buffer.concat([Buffer.from(JSON.stringify(staleSnapshot)), Buffer.from([0, 1, 2, 3, 4, 5, 6, 7])]);
+    fs.writeFileSync(binPath, binBuf);
+
+    const dryReport = await reclaimDeadRetrievalAndOrphanKeys(engine, {
+      dryRun: true,
+      graveyardPath,
+      retrievalDataFilePath: binPath
+    });
+    assert.equal(dryReport.status, "dry_run");
+    assert.equal(dryReport.storeFileScanned, true);
+    assert.equal(dryReport.totalKeysDeleted, 0);
+    assert.equal(dryReport.tombstoneNodesFound, 1);
+    assert.equal(dryReport.tombstoneEdgesFound, 1);
+    assert.equal(dryReport.emptyRootsFound, 1);
+    assert.equal(dryReport.orphanNodeDegreesFound, 1);
+    assert.equal(dryReport.orphanNameIndexFound, 1);
+    assert.equal(dryReport.orphanEdgeKeysFound, 1);
+
+    const liveReport = await reclaimDeadRetrievalAndOrphanKeys(engine, {
+      dryRun: false,
+      graveyardPath,
+      retrievalDataFilePath: binPath
+    });
+    assert.equal(liveReport.status, "reclaimed");
+    assert.equal(liveReport.totalKeysDeleted, 6);
+    assert.equal(retrievalData.has(deadGraveRecKey), false);
+    assert.equal(retrievalData.has(deadBinEdgeKey), false);
+    assert.equal(retrievalData.has(deadEmptyRootKey), false);
+    assert.equal(retrievalData.has(nowActiveRootKey), true, "active root in live KV must be spared");
+    assert.equal(retrievalData.has(invRootKey), true, "inventory root must never be deleted");
+    assert.equal(nodeDegrees.has("gn_orphan_deg"), false);
+    assert.equal(nameIndex.has("concept|OrphanName"), false);
+    assert.equal(edgeKeys.has("gn_live|gn_dead|uses"), false);
+    assert.equal(nodeDegrees.has("gn_live"), true);
+  } finally {
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test("v4.3 compactGraveyardFile archives old entries to gzip and restoreGraveyardEntries restores edges from archive", async () => {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "agm-graveyard-test-"));
+  const graveyardPath = path.join(tmpDir, "graveyard.jsonl");
+  const oldDate = new Date(Date.now() - 25 * 24 * 60 * 60 * 1000).toISOString();
+  const recentDate = new Date(Date.now() - 1 * 24 * 60 * 60 * 1000).toISOString();
+
+  const oldEdgeEntry = {
+    kind: "edge",
+    archivedAt: oldDate,
+    reason: "edge_compacted_budget",
+    edge: { id: "ge_old_arch", sourceNodeId: "n1", targetNodeId: "n2", type: "related_to", weight: 0.4, isLatest: true }
+  };
+  const recentNodeEntry = {
+    kind: "node",
+    archivedAt: recentDate,
+    reason: "manual_delete",
+    node: { id: "gn_recent", type: "concept", name: "RecentNode", properties: {}, sourceObservationIds: [] }
+  };
+
+  try {
+    fs.writeFileSync(
+      graveyardPath,
+      [JSON.stringify(oldEdgeEntry), JSON.stringify(recentNodeEntry)].join("\n") + "\n"
+    );
+
+    const compacted = compactGraveyardFile({ graveyardPath, days: 14, dryRun: false });
+    assert.equal(compacted.status, "compacted");
+    assert.equal(compacted.archivedCount, 1);
+    assert.equal(compacted.hotKeptCount, 1);
+    const archives = listGraveyardArchivePaths(tmpDir);
+    assert.equal(archives.length, 1);
+    assert.match(archives[0], /\.jsonl\.gz$/);
+
+    const stores = {
+      "mem:graph:nodes": new Map([
+        ["n1", { id: "n1", type: "project", name: "Hub", properties: {}, sourceObservationIds: [] }],
+        ["n2", { id: "n2", type: "concept", name: "Leaf", properties: {}, sourceObservationIds: [] }]
+      ]),
+      "mem:graph:edges": new Map(),
+      "mem:graph:edge-key": new Map(),
+      "mem:graph:node-degree": new Map()
+    };
+    const mockEngine = {
+      async kvList(b) {
+        return Array.from((stores[b] || new Map()).values());
+      },
+      async kvGet(b) {
+        if (b === "mem:graph:retrieval-control") return { buildId: "b_arch", nodes: 2, edges: 0 };
+        return null;
+      },
+      async kvSet(b, k, v) {
+        if (!stores[b]) stores[b] = new Map();
+        stores[b].set(k, v);
+      },
+      async applyRetrievalRecord(ctrl, kind, id, val) {
+        return { next: { ...ctrl, edges: kind === "edge" && val ? (ctrl.edges || 0) + 1 : ctrl.edges } };
+      }
+    };
+
+    const notFoundWithoutFlag = await restoreGraveyardEntries(
+      { engine: mockEngine, graveyardPath, rebuildSnapshot: async () => {} },
+      "ge_old_arch",
+      { fromArchive: false }
+    );
+    assert.equal(notFoundWithoutFlag.status, "not_found_in_graveyard");
+
+    const restored = await restoreGraveyardEntries(
+      { engine: mockEngine, graveyardPath, rebuildSnapshot: async () => {} },
+      "ge_old_arch",
+      { fromArchive: true, skipSnapshot: true }
+    );
+    assert.equal(restored.status, "restored");
+    assert.equal(restored.restoredEdgesCount, 1);
+    assert.ok(stores["mem:graph:edges"].has("ge_old_arch"));
+    assert.equal(stores["mem:graph:edge-key"].get("n1|n2|related_to"), "ge_old_arch");
+    assert.equal(stores["mem:graph:node-degree"].get("n1"), 1);
+  } finally {
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test("v4.3 inspectAndHealLogs strips engine.log OTel noise and detects 404/413/payload_too_large", async () => {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "agm-logs-test-"));
+  const engineLog = path.join(tmpDir, "engine.log");
+  const routerLog = path.join(tmpDir, "smart-router.log");
+  const cursorPath = path.join(tmpDir, "cursor.json");
+
+  try {
+    fs.writeFileSync(
+      engineLog,
+      [
+        "WARN iii::telemetry with_parent_headers invalid context",
+        "ERROR OpenTelemetry layer not found in worker"
+      ].join("\n") + "\n"
+    );
+    fs.writeFileSync(
+      routerLog,
+      [
+        "[Router] Gemini 2.5 returned 404 (cooling down)",
+        "[Router] Groq returned 413 (cooling down): payload_too_large",
+        "finish_reason: length truncated"
+      ].join("\n") + "\n"
+    );
+
+    const first = await inspectAndHealLogs("mock-secret", {
+      resetCursor: true,
+      logPaths: [engineLog, routerLog],
+      cursorPath
+    });
+    assert.ok(first.detectedIssues.includes("router_dead_model_404"));
+    assert.ok(first.detectedIssues.includes("router_groq_413"));
+    assert.ok(first.detectedIssues.includes("ipc_payload_too_large"));
+    assert.ok(first.detectedIssues.includes("truncated_openai_reply"));
+    assert.ok(first.autoHealedActions.includes("verified_smart_router_v4.3_finish_reason_length_failover"));
+
+    const engineFileReport = first.files.find((f) => f.file === "engine.log");
+    assert.deepEqual(engineFileReport?.issuesFound, []);
+
+    const second = await inspectAndHealLogs("mock-secret", {
+      logPaths: [engineLog, routerLog],
+      cursorPath
+    });
+    assert.equal(second.totalUnreadBytesRead, 0);
+    assert.equal(second.skippedUnchangedFiles, 2);
+  } finally {
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
 });

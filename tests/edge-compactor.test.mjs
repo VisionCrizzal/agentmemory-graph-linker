@@ -278,3 +278,55 @@ test("runBudgetSimulation and compactRedundantEdges (dryRun: false) work cleanly
     fs.rmSync(tmpDir, { recursive: true, force: true });
   }
 });
+
+test("v4.3 global compaction (--global) compacts redundant edges outside pageNodes while keeping minDegree >= 2", async () => {
+  const nodes = [
+    { id: "page_hub", name: "PageHub", type: "project", createdAt: "2026-11-24T00:00:00Z" },
+    { id: "page_leaf", name: "PageLeaf", type: "file", createdAt: "2026-11-24T00:00:00Z" },
+    { id: "old_hub", name: "OldHub", type: "project", createdAt: "2026-11-01T00:00:00Z" },
+    { id: "old_a", name: "OldA", type: "concept", createdAt: "2026-11-01T00:00:00Z" },
+    { id: "old_b", name: "OldB", type: "concept", createdAt: "2026-11-01T00:00:00Z" },
+    { id: "old_c", name: "OldC", type: "concept", createdAt: "2026-11-01T00:00:00Z" }
+  ];
+  const edges = [
+    { id: "ep1", sourceNodeId: "page_hub", targetNodeId: "page_leaf", type: "uses", weight: 0.9 },
+    // Old cluster completely outside pageNodes: every node has strong edges >= 2 plus redundant related_to edges
+    { id: "eo_s1", sourceNodeId: "old_hub", targetNodeId: "old_a", type: "uses", weight: 0.9 },
+    { id: "eo_s2", sourceNodeId: "old_hub", targetNodeId: "old_b", type: "depends_on", weight: 0.9 },
+    { id: "eo_s3", sourceNodeId: "old_hub", targetNodeId: "old_c", type: "imports", weight: 0.9 },
+    { id: "eo_s4", sourceNodeId: "old_a", targetNodeId: "old_b", type: "fixes", weight: 0.9 },
+    { id: "eo_s5", sourceNodeId: "old_b", targetNodeId: "old_c", type: "modifies", weight: 0.9 },
+    { id: "eo_s6", sourceNodeId: "old_a", targetNodeId: "old_c", type: "uses", weight: 0.9 },
+    { id: "eo_w1", sourceNodeId: "old_hub", targetNodeId: "old_a", type: "related_to", weight: 0.4 },
+    { id: "eo_w2", sourceNodeId: "old_hub", targetNodeId: "old_b", type: "related_to", weight: 0.4 }
+  ];
+
+  const engine = createMockEngine({ nodes, edges });
+  const pageNodes = [nodes[0], nodes[1]];
+
+  const pageOnly = await runBudgetSimulation({ engine, pageNodes }, { global: false, targetMaxReads: 10 });
+  assert.equal(pageOnly.scope, "page");
+  assert.equal(pageOnly.candidateCount, 0);
+
+  const globalSim = await runBudgetSimulation({ engine, pageNodes }, { global: true, targetMaxReads: 10 });
+  assert.equal(globalSim.scope, "global");
+  assert.equal(globalSim.candidateCount, 2);
+  assert.equal(globalSim.estimatedKvRecordsFreed, 18);
+
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "agm-global-compact-"));
+  const graveyardPath = path.join(tmpDir, "graveyard.jsonl");
+  try {
+    const applied = await compactRedundantEdges(
+      { engine, pageNodes, graveyardPath, rebuildSnapshot: async () => {} },
+      { dryRun: false, global: true, limit: 10, targetMaxReads: 10, graveyardPath, skipSnapshot: true }
+    );
+    assert.equal(applied.status, "compacted");
+    assert.equal(applied.scope, "global");
+    assert.equal(applied.compactedCount, 2);
+    assert.equal(applied.estimatedKvRecordsFreed, 18);
+    assert.ok(applied.compactedEdges.every((c) => ["eo_w1", "eo_w2"].includes(c.edgeId)));
+    assert.equal(await engine.kvGet("mem:graph:edges", "ep1") !== null, true);
+  } finally {
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});

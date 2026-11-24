@@ -9,6 +9,9 @@ import {
   inspectAndCleanResponse,
   buildLocalExtractiveFallback,
   selectTargetsForFormat,
+  computeCooldownMs,
+  sanitizeForTarget,
+  detectExpectedFormat,
   TARGETS,
   FAST_MODEL_ORDER,
   ACCURACY_MODEL_ORDER
@@ -222,4 +225,97 @@ test("buildLocalExtractiveFallback <observation> extracts clean files, skips /tm
   assert.match(xmlNoisyOnly, /<files><\/files>/);
   assert.doesNotMatch(xmlNoisyOnly, /\.agentmemory\/\.env/);
   assert.doesNotMatch(xmlNoisyOnly, /<concept>agent-workflow<\/concept>/);
+});
+
+test("v4.3 computeCooldownMs handles 413, 404, 400 vs tool_use_failed, 429 PerDay, and Z Fold 3", () => {
+  const groqTarget = TARGETS.find((t) => t.model === "openai/gpt-oss-120b");
+  const zfoldTarget = TARGETS.find((t) => t.url.includes("127.0.0.1:8080"));
+  const geminiTarget = TARGETS.find((t) => t.model === "gemini-4-hydrogen");
+
+  assert.equal(computeCooldownMs(groqTarget, 413, "request too large"), 0);
+  assert.equal(computeCooldownMs(geminiTarget, 404, "model not found"), 30 * 60 * 1000);
+  assert.equal(computeCooldownMs(groqTarget, 400, "tool_use_failed"), 15 * 1000);
+  assert.equal(computeCooldownMs(geminiTarget, 400, "invalid argument"), 10 * 60 * 1000);
+  assert.equal(computeCooldownMs(geminiTarget, 429, "Quota exceeded tokens per day"), 10 * 60 * 1000);
+  assert.equal(computeCooldownMs(geminiTarget, 499, "unclosed_graph_xml"), 15 * 1000);
+  assert.equal(computeCooldownMs(zfoldTarget, 0, "fetch failed"), 5 * 60 * 1000);
+  assert.equal(computeCooldownMs(geminiTarget, 503, "unavailable"), 45 * 1000);
+
+  assert.equal(geminiTarget?.timeoutMs, 24000);
+  assert.equal(zfoldTarget?.timeoutMs, 3000);
+  for (const groqModel of ["openai/gpt-oss-120b", "openai/gpt-oss-20b", "qwen/qwen3.8-27b"]) {
+    assert.equal(TARGETS.find((t) => t.model === groqModel)?.maxChars, 8500);
+  }
+});
+
+test("v4.3 sanitizeForTarget enforces 8500 char cap for Groq while keeping 12000 default", () => {
+  const largePayload = {
+    messages: [
+      { role: "system", content: "system" },
+      { role: "user", content: "A".repeat(10000) }
+    ]
+  };
+  const untouchedDefault = sanitizeForTarget(largePayload, 12000);
+  assert.equal(untouchedDefault.messages[1].content.length, 10000);
+
+  const trimmedGroq = sanitizeForTarget(largePayload, 8500);
+  assert.ok(trimmedGroq.messages[1].content.length < 6000);
+  assert.match(trimmedGroq.messages[1].content, /\.\.\.\[trimmed middle observations/);
+});
+
+test("v4.3 handles <temporal_graph> and self-closing <relationships/> in detection, inspection, and fallback", () => {
+  assert.equal(detectExpectedFormat("Extract <temporal_graph> from observations"), "temporal_graph");
+  assert.equal(detectExpectedFormat("Temporal Knowledge Extraction system prompt"), "temporal_graph");
+  assert.equal(detectExpectedFormat("Knowledge graph extraction <entities>"), "graph");
+
+  const temporalResp = JSON.stringify({
+    choices: [
+      {
+        finish_reason: "length",
+        message: {
+          content:
+            '<thought>reasoning</thought><temporal_graph><entities><entity type="tool" name="graph\u2011linker"/></entities><relationships><relationship type="uses" source="graph\u2011linker" target="Node.js" weight="0.9"/></relationships></temporal_graph>'
+        }
+      }
+    ]
+  });
+  const cleanedTemporal = inspectAndCleanResponse(temporalResp, "temporal_graph");
+  assert.equal(cleanedTemporal.ok, true);
+  const temporalText = JSON.parse(cleanedTemporal.data).choices[0].message.content;
+  assert.match(temporalText, /^<temporal_graph>[\s\S]*<\/temporal_graph>$/);
+  assert.match(temporalText, /name="graph-linker"/);
+
+  const selfClosingRel = JSON.stringify({
+    choices: [
+      {
+        finish_reason: "length",
+        message: { content: '<entities><entity type="concept" name="Solo"/></entities><relationships/>' }
+      }
+    ]
+  });
+  const cleanedSelfClosing = inspectAndCleanResponse(selfClosingRel, "graph");
+  assert.equal(cleanedSelfClosing.ok, true);
+  assert.match(JSON.parse(cleanedSelfClosing.data).choices[0].message.content, /<relationships\s*\/>/);
+
+  const unclosedTemporal = JSON.stringify({
+    choices: [{ finish_reason: "stop", message: { content: "<temporal_graph><entities></entities>" } }]
+  });
+  assert.deepEqual(inspectAndCleanResponse(unclosedTemporal, "temporal_graph"), {
+    ok: false,
+    reason: "unclosed_temporal_graph_xml"
+  });
+
+  const temporalFallback = JSON.parse(
+    buildLocalExtractiveFallback({
+      messages: [{ role: "system", content: "Temporal knowledge extraction <temporal_graph>" }]
+    })
+  ).choices[0].message.content;
+  assert.match(temporalFallback, /^<temporal_graph>[\s\S]*<\/temporal_graph>$/);
+
+  const graphFallback = JSON.parse(
+    buildLocalExtractiveFallback({
+      messages: [{ role: "system", content: "Extract <entities> graph" }]
+    })
+  ).choices[0].message.content;
+  assert.match(graphFallback, /<entities><\/entities>[\s\S]*<relationships><\/relationships>/);
 });

@@ -1,4 +1,4 @@
-# AgentMemory Knowledge Graph Linker Reference (v4.1)
+# AgentMemory Knowledge Graph Linker Reference (v4.3)
 
 ## 1. The `maxReads: 4096` KV Budget Architecture
 
@@ -125,53 +125,59 @@ In AgentMemory, every node and edge lives across **5 synchronized KV layers** in
 
 ### Immunity Whitelist & Cold Graveyard (`~/.agentmemory/graveyard.jsonl`)
 - **Immune Nodes**: `decision`, `preference`, `pattern`, `person`, `project`, `milestone`, `song`, any `error` node with a `fixes` edge, thematic domain anchors, and any hub with `degree >= 4` are immune from `--prune`.
-- **Cold Graveyard**: Before `--prune`, `--dedup`, `--delete`, `--merge-plan`, or `--compact-edges --apply` removes any node or edge from KV, it writes `{ archivedAt, reason, ... }` to `~/.agentmemory/graveyard.jsonl`.
-- **Lossless Recovery (`--restore`)**: `node graph-linker.mjs --restore "<name_or_id|--last|--list>"` restores archived nodes, incident edges, and facets back into all 5 KV layers.
+- **Cold Graveyard & Gzip Rotation**: Before `--prune`, `--dedup`, `--delete`, `--merge-plan`, or `--compact-edges --apply` removes any node or edge from KV, it writes `{ archivedAt, kind, reason, ... }` to `~/.agentmemory/graveyard.jsonl`. Running `--graveyard-compact [--days 14]` compresses older entries into monthly `~/.agentmemory/graveyard-archive-YYYY-MM.jsonl.gz` archives while keeping recent rows hot.
+- **Lossless Recovery (`--restore`)**: `node graph-linker.mjs --restore "<name_or_id|--last|--list>" [--from-archive]` restores archived nodes (`kind: "node"`) and compacted edges (`kind: "edge"`), incident edges, and facets back into all 5 KV layers without silently dropping unrecognized entries.
 
 ### Verification Gate (`--verify-json [--strict]`)
-`runVerifyJson` & `evaluateVerifyInvariants` run a non-destructive read-only sweep combining `POST /agentmemory/graph/query` (`limit: 500`), `GET /agentmemory/graph/index`, `GET /agentmemory/graph/stats`, `performGraphAudit`, and `maintenance.lock` status:
-- Returns `{ status: "verified" | "failed", version: "4.0", strict, invariants: { unlinkedCount, globalDeg0Count, incompleteRecords, auditReducible, truncated, maintenanceLockActive, coverage, indexState, indexReady, viewNodes, viewEdges, totalStoreNodes, totalStoreEdges, ... }, checks: { viewLinked, globalConnected, indexComplete, auditClean, untruncated, strictBudgetOk, indexReady, maintenanceUnlocked } }`.
-- Exits `0` iff `unlinkedCount === 0 && globalDeg0Count === 0 && incompleteRecords === 0 && auditReducible === 0 && (!strict || !truncated)`; otherwise exits `1`.
-- Note on `@agentmemory/agentmemory` pagination vs. read budget: `POST /agentmemory/graph/query { limit: 500 }` returns `truncated: true` whenever **either** `reader.exhausted` hits `maxReads: 4096` (dropping tail edges) **or** `totalStoreNodes > 500` (non-null pagination `cursor`). Use `--simulate-budget` (target `wouldTruncate: false`) and scoped queries (`startNodeId`, `limit: 500`) to confirm read-budget health on stores with `> 500` nodes, and reserve `--verify-json --strict` for untruncated slices (`totalStoreNodes <= 500`).
+`runVerifyJson` & `evaluateVerifyInvariants` run a non-destructive read-only sweep combining `POST /agentmemory/graph/query` (`limit: 500`), `GET /agentmemory/graph/index`, `GET /agentmemory/graph/stats`, `performGraphAudit`, `estimateSubgraphReadCost`, and `maintenance.lock` status:
+- Returns `{ status: "verified" | "failed", version: "4.3", strict, invariants: { unlinkedCount, globalDeg0Count, incompleteRecords, auditReducible, truncated, pageTruncated, budgetExhausted, estimatedReads, maxReads, headroomReads, maintenanceLockActive, coverage, indexState, indexReady, viewNodes, viewEdges, totalStoreNodes, totalStoreEdges, ... }, checks: { viewLinked, globalConnected, indexComplete, auditClean, untruncated, budgetWithinLimit, strictBudgetOk, indexReady, maintenanceUnlocked } }`.
+- Exits `0` iff `unlinkedCount === 0 && globalDeg0Count === 0 && incompleteRecords === 0 && auditReducible === 0 && (!strict || !budgetExhausted)`; otherwise exits `1`.
+- Note on `@agentmemory/agentmemory` pagination vs. read budget: `POST /agentmemory/graph/query { limit: 500 }` sets `truncated: true` whenever `totalStoreNodes > 500` (non-null cursor) OR `reader.exhausted` exceeds `maxReads: 4096`. v4.3 computes `budgetExhausted` directly via `estimateSubgraphReadCost(viewNodes, allEdges)` (`estimatedReads > 4096`), keeping `pageTruncated` informational so healthy stores with `> 500` nodes pass `--verify-json --strict` whenever `estimatedReads <= 4096`.
 
 ---
 
-## 7. Real `iii-engine` RAM & Extraction Optimization (`--optimize-ram` & `--heal`)
+## 7. Real `iii-engine` RAM, 0.9.33 Compatibility & Extraction Optimization (`--optimize-ram`, `--reclaim-dead`, `--heal`)
 
-Why AgentMemory grows in RAM and dead letters on busy sessions:
-- Thousands of uncompacted nodes/edges expand into `120,000+` doubly-linked posting records in `mem:graph:retrieval-data`.
-- Capping `MAX_OBS_PER_SESSION` at `800` caused long sessions to drop observations into dead letters, while `event::session::stopped` re-ran graph extraction over the entire session observation list on every turn.
+Why AgentMemory grows in RAM/disk and drops frames on `@agentmemory/agentmemory@0.9.33` (`iii 0.25.1`):
+- `state_store.db` is loaded completely into `state-0.22.22` worker RAM (~4x JSON-to-Rust expansion). Deleting nodes/edges historically overwrote `record:*` with `{ row: null, postings: [] }` tombstones and retained `{ head: null, count: 0 }` empty posting roots.
+- `worker-compose.yaml` sets `AGENTMEMORY_DATA_DIR=~/Library/Application Support/agentmemory`, while `graph-linker` / `smart-router` write `~/.agentmemory/maintenance.lock`.
+- `state::list_keys` on `mem:graph:retrieval-data` exceeds the 64 MiB (`67108864` byte) `iii` WebSocket limit.
 
-`node graph-linker.mjs --optimize-ram` (and `applySystemAndRamPatches`):
+`node graph-linker.mjs --optimize-ram` / `--heal` / `--reclaim-dead`:
 1. Tunes `~/.agentmemory/.env` with **`MAX_OBS_PER_SESSION=0`** (unlimited observations per session, preventing dead-letter drops) and `AGENTMEMORY_CAPTURE_OUTPUT_MAX=3500`.
-2. Patches `dist/*.mjs` with:
-   - `maxReads: 4096` (`8MB`) and `parseAttrs` XML decoding.
-   - **`event::session::stopped` watermark (`graph_wm:<sessionId>` in `KV.config`)**: Tracks `newestIso` (with a 10-minute default floor) and skips `maintenance.lock`, so only newly compressed non-`DIRECT_GRAPH_XML` observations are queued for extraction.
-   - **`extractGraphHeuristics` & `mem::graph-extract` noise/orphan guard**: Normalizes NFKC + Unicode hyphens, drops scratch paths & unmapped CJK before node construction, honors `maintenance.lock` (bypassed only by `DIRECT_GRAPH_XML`), and filters out degree-0 orphan nodes unless `isDirectXml || allowIsolated === true`.
-3. Runs `--dedup` and `--prune` to evict duplicate/scratch records from `mem:graph:retrieval-data`, then triggers `mem::session-sweep` and `mem::graph-snapshot-rebuild`.
+2. Patches `dist/*.mjs` across all 10 `0.9.33` anchors via `applyDistContentPatches`:
+   - `maxReads: 4096` (`8MB`), `parseAttrs` XML decoding, AND `parseTemporalGraphXml` XML attribute/property decoding.
+   - **`MAX_HEURISTIC_EDGES_PER_OBS = 4`** (reduced from `12`) and **`mem::graph-extract` `obsIds.slice(-32)`** audit target cap.
+   - **Dual-path `maintenance.lock` guards** checking both `AGENTMEMORY_DATA_DIR/maintenance.lock` and `~/.agentmemory/maintenance.lock` in `mem::graph-extract` and `event::session::stopped` (`graph_wm:<sessionId>`).
+   - **`extractGraphHeuristics` & `mem::graph-extract` noise/orphan guard**: Normalizes NFKC + Unicode hyphens, drops scratch paths & unmapped CJK, and filters degree-0 orphan nodes unless `isDirectXml || allowIsolated === true`.
+3. `createApplyRetrievalRecord` uses `kvDelete` on `record:*` (`input === null`) and deletes empty non-inventory `root:*` (while preserving `nodes`/`edges`/`historyEdges` inventory roots). `--reclaim-dead` sweeps graveyard-derived + live-verified `.bin` tombstones/empty roots and orphaned `node-degree`/`name-index`/`edge-key` keys without calling `kvList` on `mem:graph:retrieval-data`. `listScopeWithFallback` chunks `state::get` by key whenever `payload_too_large` occurs.
 
 ---
 
-## 8. Task-Aware Smart AI Router Architecture (`smart-router.mjs` v4.1)
+## 8. Task-Aware Smart AI Router Architecture (`smart-router.mjs` v4.3)
 
 `router/smart-router.mjs` runs at `:3118` (loaded from `~/.agentmemory/.env`) with **14-Tier Task-Aware Model Tiering** via `selectTargetsForFormat(expectedFormat, targets)`:
 
 | Task Format | Tier Order | Primary Goal |
 | :--- | :--- | :--- |
 | **`observation` / `any`** (`FAST_MODEL_ORDER`) | `gemini-3.1-flash-lite-preview` -> `gemini-flash-lite-latest` -> `openai/gpt-oss-20b` -> `gemma-4-26b-a4b-it` -> `gemma-4-31b-it` -> `qwen/qwen3.8-27b` -> `gemini-flash-latest` -> `gemini-3.8-flash` -> `gemini-3-flash-preview` -> `gemini-4-hydrogen` -> `openai/gpt-oss-120b` -> Z Fold 3 USB/Wi-Fi (`qwen2.5-3b-instruct`) -> Local Extractive Fallback | Low latency, high quota for frequent per-tool `<observation>` calls (protects 20-RPD tiers) |
-| **`summary` / `entities` / `graph` / `temporal_graph`** (`ACCURACY_MODEL_ORDER`) | `gemini-4-hydrogen` -> `gemini-3-flash-preview` -> `gemini-3.8-flash` -> `gemini-flash-latest` -> `openai/gpt-oss-120b` -> `gemma-4-31b-it` -> `gemma-4-26b-a4b-it` -> `gemini-3.1-flash-lite-preview` -> `gemini-flash-lite-latest` -> `openai/gpt-oss-20b` -> `qwen/qwen3.8-27b` -> Z Fold 3 USB/Wi-Fi (`qwen2.5-3b-instruct`) -> Local Extractive Fallback | Higher reasoning accuracy for `<summary>` & graph extraction |
+| **`summary` / `entities` / `graph` / `temporal_graph`** (`ACCURACY_MODEL_ORDER`) | `gemini-4-hydrogen` -> `gemini-3-flash-preview` -> `gemini-3.8-flash` -> `gemini-flash-latest` -> `openai/gpt-oss-120b` -> `gemma-4-31b-it` -> `gemma-4-26b-a4b-it` -> `gemini-3.1-flash-lite-preview` -> `gemini-flash-lite-latest` -> `openai/gpt-oss-20b` -> `qwen/qwen3.8-27b` -> Z Fold 3 USB/Wi-Fi (`qwen2.5-3b-instruct`) -> Local Extractive Fallback | Higher reasoning accuracy for `<summary>` & graph/temporal extraction |
 
-Additional v4.0/v4.1 router hardening:
-- **Per-target `extraPayload` & timeouts**: `gemini-4-hydrogen` (`timeoutMs: 18000`) and `gemini-3-flash-preview` (`timeoutMs: 15000`) inject `{ reasoning_effort: "low" }` by default to eliminate slow thinking stalls, while `gemma-4-31b-it` / `gemma-4-26b-a4b-it` omit `reasoning_effort` (unsupported, returns HTTP 400) with `timeoutMs: 25000`.
-- **`<observation>` & `<summary>` XML sanitization (`sanitizeObservationOrSummaryXml`)**: Cleans `<file>` and `<concept>` entries via `isNoisyScratchEntityName`, `CJK_CANONICAL_MAP`, and `normalizeUnicodeDashes`.
-- **Clean Local Extractive Fallback (`buildLocalExtractiveFallback`)**: Both `<summary>` and `<observation>` branches extract real file paths and concepts from `userMsg`, skip `/tmp/` and scratch files, and never inject hardcoded fake `~/.agentmemory/.env` or `agent-workflow` edges.
-- **`sanitizeGraphXmlOutput`**: Supports both self-closing (`<entity .../>`) and body-element (`<entity ...>...</entity>`, `<relationship ...>...</relationship>`) XML tags.
-- **`GET /` status JSON**: Reports `version: "4.1"`, `features`, `chains: { fast, accuracy }`, and `chain`.
-- **Entrypoint guard**: `server.listen(...)` runs only when executed directly (`process.argv[1]`), allowing unit tests to import exported pure helpers without binding port `:3118`.
+Additional v4.3 router hardening:
+- **Per-target prompt caps & timeouts**: Groq tiers (`openai/gpt-oss-120b`, `openai/gpt-oss-20b`, `qwen/qwen3.8-27b`) enforce `maxChars: 8500` via per-target `sanitizeForTarget(parsed, target.maxChars || 12000)` to prevent `413` payload rejections while keeping `12000` on Gemini tiers; tuned timeouts (`gemini-4-hydrogen`: `24000`, `gemini-3.1-flash-lite-preview`: `18000`, `gemini-flash-lite-latest`: `16000`, Z Fold 3: `3000`).
+- **Status-aware cooldowns (`computeCooldownMs`)**: `413 -> 0ms` (fail over immediately without poisoning other tiers), `404 -> 30m`, `400` (`tool_use_failed` `15s`, else `10m`), `429 PerDay -> 10m`, `499 -> 15s`, Z Fold 3 `-> 5m`.
+- **`<temporal_graph>` & self-closing `<relationships/>` support**: `detectExpectedFormat` classifies `<temporal_graph>` / `Temporal Knowledge Extraction`; `inspectAndCleanResponse`, `buildLocalExtractiveFallback`, and maintenance lock freeze handle `<temporal_graph>...</temporal_graph>` and `<relationships/>`.
+- **Dual-path maintenance lock & `GET /` status JSON**: Checks both `MAINTENANCE_LOCK_PATH` and `~/.agentmemory/maintenance.lock`; reports `version: "4.3"`, `features`, `chains: { fast, accuracy }`, and `chain`.
 
 ---
 
 ## 9. Changelog
+
+### v4.3 (2026-11-24) — `@agentmemory/agentmemory@0.9.33` Compatibility, Zero-Tombstone Reclamation & Router v4.3
+- **Full `0.9.33` Dist Patch Suite (`applyDistContentPatches`)**: Added `parseTemporalGraphXml` XML decoding, `MAX_HEURISTIC_EDGES_PER_OBS = 4`, `mem::graph-extract` `obsIds.slice(-32)` audit cap, and dual-path `maintenance.lock` upgrades (checking both `AGENTMEMORY_DATA_DIR` and `~/.agentmemory`) in `mem::graph-extract` and `event::session::stopped`.
+- **Zero-Tombstone KV Lifecycle & Dead Key Reclamation (`--reclaim-dead`)**: Replaced `{ row: null, postings: [] }` tombstones and empty non-inventory roots in `createApplyRetrievalRecord` with `kvDelete`, added `listScopeWithFallback` chunked `64 MiB` fallback, fixed composite `["adjacency", id]` / `["mem:graph:name-index", ...]` membership deletion across `semantic-planner.mjs` & `graph-linker.mjs`, and added `--reclaim-dead` (live `kvGet` verification of graveyard + `.bin` candidates).
+- **Global Edge Compaction, Cold Graveyard Gzip Rotation & Strict Budget Separation**: Added `--global` support to `--simulate-budget` and `--compact-edges` (`estimatedKvRecordsFreed`), added `--graveyard-compact [--days N]` (monthly `.jsonl.gz`) + edge & `--from-archive` support in `--restore`, stripped OTel noise + added `404`/`413`/`payload_too_large` detection in `inspectAndHealLogs`, and separated informational `pageTruncated` from `budgetExhausted` in `--verify-json --strict`.
+- **Smart AI Router v4.3**: Added per-target `8,500`-char Groq prompt cap, status-aware `computeCooldownMs`, tuned target timeouts, `<temporal_graph>` + `<relationships/>` handling, and dual-path `maintenance.lock` detection.
 
 ### v4.1 (2026-11-16) — Token-Efficient Consolidation & One-Shot Compaction Cycle
 - **Compact Candidate Serialization & Clean JSON Stdout (`--quiet` / `--json` / `--minify`)**:

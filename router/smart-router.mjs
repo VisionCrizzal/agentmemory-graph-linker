@@ -5,18 +5,19 @@ import os from "node:os";
 import { fileURLToPath } from "node:url";
 
 /**
- * AgentMemory 14-Tier Task-Aware Fault-Tolerant Smart AI Router (v4.1)
- * - Task-aware model tiering (fast high-quota for <observation>, accuracy-first for <summary> & <entities>)
- * - Includes Gemini 4 Hydrogen, Gemini 3 Flash Preview (reasoning_effort: low), and Gemma 4 31B IT (14.4K RPD)
+ * AgentMemory 14-Tier Task-Aware Fault-Tolerant Smart AI Router (v4.3)
+ * - Task-aware model tiering (fast high-quota for <observation>, accuracy-first for <summary> & <entities> / <temporal_graph>)
+ * - Includes Gemini 4 Hydrogen, Gemini 3 Flash Preview (reasoning_effort: low), Gemma 4 31B IT (14.4K RPD), and Groq 8,500-char prompt capping (413 prevention)
  * - Surrogate-safe UTF-16 prompt & fallback slicing (#1598)
- * - Truncated reply (finish_reason === "length" / unclosed XML) detection & automatic tier failover (#1495)
- * - Zero-Token Hallucination, Unicode dash & Scratch Noise Gate on <entities>, <observation>, and <summary> XML
+ * - Truncated reply (finish_reason === "length" / unclosed XML / self-closing <relationships/>) detection & automatic tier failover (#1495)
+ * - Zero-Token Hallucination, Unicode dash & Scratch Noise Gate on <entities>, <temporal_graph>, <observation>, and <summary> XML
  * - Nested XML entity unescaping so &amp;quot; / &amp;lt; phantoms never enter the graph
- * - Instant Zero-Token DIRECT_GRAPH_XML passthrough (<1ms) and Maintenance Lock freeze
+ * - Instant Zero-Token DIRECT_GRAPH_XML passthrough (<1ms) and dual-path Maintenance Lock freeze
  */
 
 const AGENTMEMORY_DIR = process.env.AGENTMEMORY_DATA_DIR || path.join(os.homedir(), ".agentmemory");
 const MAINTENANCE_LOCK_PATH = path.join(AGENTMEMORY_DIR, "maintenance.lock");
+const HOME_MAINTENANCE_LOCK_PATH = path.join(os.homedir(), ".agentmemory", "maintenance.lock");
 
 const HALLUCINATION_ENTITY_REGEX =
   /\b(invasion\s+german|german\s+invasion|third\s+reich|adolf\s+hitler|nazi\s+party|world\s+war\s+ii|holocaust|soviet\s+invasion|roman\s+empire|medieval\s+europe)\b/i;
@@ -227,7 +228,7 @@ const TARGETS = [
     },
     model: "gemini-4-hydrogen",
     extraPayload: { reasoning_effort: "low" },
-    timeoutMs: 18000
+    timeoutMs: 24000
   },
   {
     name: "Gemini 3 Flash (Google AI Studio - Reasoning)",
@@ -268,6 +269,7 @@ const TARGETS = [
       "Content-Type": "application/json"
     },
     model: "openai/gpt-oss-120b",
+    maxChars: 8500,
     timeoutMs: 15000
   },
   {
@@ -298,7 +300,7 @@ const TARGETS = [
       "Content-Type": "application/json"
     },
     model: "gemini-3.1-flash-lite-preview",
-    timeoutMs: 12000
+    timeoutMs: 18000
   },
   {
     name: "Gemini Flash Lite (Google AI Studio - Fast Quota)",
@@ -308,7 +310,7 @@ const TARGETS = [
       "Content-Type": "application/json"
     },
     model: "gemini-flash-lite-latest",
-    timeoutMs: 12000
+    timeoutMs: 16000
   },
   {
     name: "Groq (GPT-OSS 20B - Super Fast & High Quota)",
@@ -318,6 +320,7 @@ const TARGETS = [
       "Content-Type": "application/json"
     },
     model: "openai/gpt-oss-20b",
+    maxChars: 8500,
     timeoutMs: 12000
   },
   {
@@ -328,6 +331,7 @@ const TARGETS = [
       "Content-Type": "application/json"
     },
     model: "qwen/qwen3.8-27b",
+    maxChars: 8500,
     timeoutMs: 12000
   },
   {
@@ -337,7 +341,7 @@ const TARGETS = [
       "Content-Type": "application/json"
     },
     model: "qwen2.5-3b-instruct",
-    timeoutMs: 4000
+    timeoutMs: 3000
   },
   {
     name: "Z Fold 3 (Local Wi-Fi)",
@@ -346,7 +350,7 @@ const TARGETS = [
       "Content-Type": "application/json"
     },
     model: "qwen2.5-3b-instruct",
-    timeoutMs: 4000
+    timeoutMs: 3000
   }
 ];
 
@@ -412,19 +416,31 @@ function isCoolingDown(target) {
   return Date.now() < until;
 }
 
-function markCooldown(target, status, errText = "") {
-  let ms = 45000;
-  if (status === 429 && (errText.includes("tokens per day") || errText.includes("PerDay"))) {
-    ms = 10 * 60 * 1000;
-  } else if (status === 499) {
-    ms = 15 * 1000;
-  } else if (
-    target.url.includes("127.0.0.1:8080") ||
-    target.url.includes("192.168.1.231:8080")
-  ) {
-    ms = 120 * 1000;
+function computeCooldownMs(target, status, errText = "") {
+  const msg = String(errText || "");
+  if (status === 413) return 0;
+  if (status === 404) return 30 * 60 * 1000;
+  if (status === 400) {
+    return /tool_use_failed/i.test(msg) ? 15 * 1000 : 10 * 60 * 1000;
   }
-  cooldownUntil.set(target.name, Date.now() + ms);
+  if (status === 429 && (msg.includes("tokens per day") || msg.includes("PerDay"))) {
+    return 10 * 60 * 1000;
+  }
+  if (status === 499) return 15 * 1000;
+  if (
+    target?.url &&
+    (target.url.includes("127.0.0.1:8080") || target.url.includes("192.168.1.231:8080"))
+  ) {
+    return 5 * 60 * 1000;
+  }
+  return 45 * 1000;
+}
+
+function markCooldown(target, status, errText = "") {
+  const ms = computeCooldownMs(target, status, errText);
+  if (ms > 0) {
+    cooldownUntil.set(target.name, Date.now() + ms);
+  }
 }
 
 /**
@@ -450,20 +466,25 @@ function sliceTailSurrogateSafe(str, maxLen) {
   return str.slice(start);
 }
 
-function sanitizeForTarget(payload) {
+function sanitizeForTarget(payload, maxTotalChars = 12000) {
   if (!payload || !Array.isArray(payload.messages)) return payload;
 
-  const MAX_TOTAL_CHARS = 12000;
+  const limit =
+    Number.isFinite(Number(maxTotalChars)) && Number(maxTotalChars) > 0
+      ? Number(maxTotalChars)
+      : 12000;
   const totalChars = payload.messages.reduce(
     (sum, m) => sum + (typeof m.content === "string" ? m.content.length : 0),
     0
   );
-  if (totalChars <= MAX_TOTAL_CHARS) return payload;
+  if (totalChars <= limit) return payload;
+
+  const perMsgThreshold = limit <= 9000 ? 2800 : 4000;
+  const keepHead = limit <= 9000 ? 2400 : 3500;
+  const keepTail = limit <= 9000 ? 3200 : 4500;
 
   const messages = payload.messages.map((m) => {
-    if (typeof m.content !== "string" || m.content.length <= 4000) return m;
-    const keepHead = 3500;
-    const keepTail = 4500;
+    if (typeof m.content !== "string" || m.content.length <= perMsgThreshold) return m;
     const content =
       sliceHeadSurrogateSafe(m.content, keepHead) +
       "\n\n...[trimmed middle observations to stay within rate & latency limits]...\n\n" +
@@ -489,7 +510,7 @@ function inspectAndCleanResponse(rawText, expectedFormat = "any") {
     }
 
     const fmt = String(expectedFormat || "any").trim().toLowerCase().replace(/^<|>$/g, "");
-    const normalizedFormat = fmt === "entities" || fmt === "temporal_graph" ? "graph" : fmt;
+    const normalizedFormat = fmt === "entities" ? "graph" : fmt;
 
     for (const c of obj.choices) {
       const finishReason = c?.finish_reason;
@@ -497,7 +518,7 @@ function inspectAndCleanResponse(rawText, expectedFormat = "any") {
 
       let text = rawContent
         .replace(
-          /<(?:thought|think)>[\s\S]*?(?:<\/(?:thought|think)>|(?=<(?:summary|observation|entities)>))/gi,
+          /<(?:thought|think)>[\s\S]*?(?:<\/(?:thought|think)>|(?=<(?:summary|observation|entities|temporal_graph)>))/gi,
           ""
         )
         .trim();
@@ -505,7 +526,10 @@ function inspectAndCleanResponse(rawText, expectedFormat = "any") {
       if (finishReason === "length") {
         const hasCompleteSummary = /<summary>[\s\S]*?<\/summary>/i.test(text);
         const hasCompleteObs = /<observation>[\s\S]*?<\/observation>/i.test(text);
-        const hasCompleteGraph = /<entities>[\s\S]*?<\/relationships>/i.test(text);
+        const hasCompleteGraph =
+          /<temporal_graph>[\s\S]*?<\/temporal_graph>/i.test(text) ||
+          (!/<temporal_graph>/i.test(text) &&
+            /<entities>[\s\S]*?(?:<\/relationships>|<relationships\s*\/>)/i.test(text));
         if (!hasCompleteSummary && !hasCompleteObs && !hasCompleteGraph) {
           return { ok: false, reason: "finish_reason_length_truncated" };
         }
@@ -530,9 +554,16 @@ function inspectAndCleanResponse(rawText, expectedFormat = "any") {
         return { ok: false, reason: "unclosed_observation_xml" };
       }
       if (
-        normalizedFormat === "graph" &&
+        (normalizedFormat === "temporal_graph" || /<temporal_graph>/i.test(text)) &&
+        /<temporal_graph>/i.test(text) &&
+        !/<\/temporal_graph>/i.test(text)
+      ) {
+        return { ok: false, reason: "unclosed_temporal_graph_xml" };
+      }
+      if (
+        (normalizedFormat === "graph" || normalizedFormat === "temporal_graph") &&
         /<entities>/i.test(text) &&
-        !/<\/relationships>/i.test(text)
+        !/(?:<\/relationships>|<relationships\s*\/>)/i.test(text)
       ) {
         return { ok: false, reason: "unclosed_graph_xml" };
       }
@@ -545,8 +576,12 @@ function inspectAndCleanResponse(rawText, expectedFormat = "any") {
         const m = text.match(/<observation>[\s\S]*?<\/observation>/i);
         if (m) text = m[0];
         text = sanitizeObservationOrSummaryXml(escapeXmlBareAmpersands(text));
+      } else if (/<temporal_graph>/i.test(text)) {
+        const m = text.match(/<temporal_graph>[\s\S]*?<\/temporal_graph>/i);
+        if (m) text = m[0];
+        text = sanitizeGraphXmlOutput(escapeXmlBareAmpersands(text));
       } else if (/<entities>/i.test(text)) {
-        const m = text.match(/<entities>[\s\S]*?<\/relationships>/i);
+        const m = text.match(/<entities>[\s\S]*?(?:<\/relationships>|<relationships\s*\/>)/i);
         if (m) text = m[0];
         text = sanitizeGraphXmlOutput(escapeXmlBareAmpersands(text));
       }
@@ -583,6 +618,12 @@ function detectExpectedFormat(systemMsg = "") {
   }
   if (sys.includes("<observation>")) {
     return "observation";
+  }
+  if (
+    sys.includes("<temporal_graph>") ||
+    sys.toLowerCase().includes("temporal knowledge extraction")
+  ) {
+    return "temporal_graph";
   }
   if (sys.includes("knowledge graph extraction") || sys.includes("<entities>")) {
     return "graph";
@@ -929,6 +970,11 @@ ${decisionList}
   ${filesXml}
   <importance>5</importance>
 </observation>`;
+  } else if (format === "temporal_graph") {
+    content =
+      "<temporal_graph>\n  <entities></entities>\n  <relationships></relationships>\n</temporal_graph>";
+  } else if (format === "graph") {
+    content = "<entities></entities>\n<relationships></relationships>";
   } else {
     content = "OK";
   }
@@ -970,7 +1016,7 @@ const server = http.createServer(async (req, res) => {
     res.end(
       JSON.stringify({
         status: "ok",
-        version: "4.1",
+        version: "4.3",
         features: [
           "task-aware-model-tiering (fast-observation vs accuracy-summary-graph)",
           "surrogate-safe-truncation (#1598)",
@@ -979,7 +1025,9 @@ const server = http.createServer(async (req, res) => {
           "observation-summary-xml-sanitization",
           "nested-xml-entity-unescaping",
           "direct-graph-xml-zero-token-passthrough",
-          "maintenance-lock-graph-freeze"
+          "maintenance-lock-graph-freeze",
+          "groq-8500-char-cap-and-smart-cooldowns",
+          "temporal-graph-and-self-closing-relationships-support"
         ],
         chains: {
           fast: fastChain,
@@ -1003,7 +1051,7 @@ const server = http.createServer(async (req, res) => {
     return;
   }
 
-  const sanitized = sanitizeForTarget(parsed);
+  const sanitized = sanitizeForTarget(parsed, 12000);
 
   const messages = Array.isArray(parsed?.messages) ? parsed.messages : [];
   const systemMsg = messages.find((m) => m.role === "system")?.content || "";
@@ -1014,13 +1062,18 @@ const server = http.createServer(async (req, res) => {
 
   const expectedFormat = detectExpectedFormat(systemMsg);
   const isSummarize = expectedFormat === "summary";
-  const isGraphExtraction = expectedFormat === "graph";
+  const isGraphExtraction = expectedFormat === "graph" || expectedFormat === "temporal_graph";
 
-  const isMaintenanceLocked = fs.existsSync(MAINTENANCE_LOCK_PATH);
+  const isMaintenanceLocked =
+    fs.existsSync(MAINTENANCE_LOCK_PATH) || fs.existsSync(HOME_MAINTENANCE_LOCK_PATH);
 
   // If maintenance lock is active, freeze background LLM graph extraction (0 tokens, 0ms)
   if (isMaintenanceLocked && isGraphExtraction && !allUserText.includes("DIRECT_GRAPH_XML")) {
     console.log("🔒 [Smart Router] Maintenance Lock active: Blocked background graph extraction prompt (0 tokens, 0ms)");
+    const lockedContent =
+      expectedFormat === "temporal_graph"
+        ? "<temporal_graph>\n  <entities></entities>\n  <relationships></relationships>\n</temporal_graph>"
+        : "<entities>\n</entities>\n<relationships>\n</relationships>";
     res.writeHead(200, { "Content-Type": "application/json" });
     res.end(
       JSON.stringify({
@@ -1033,7 +1086,7 @@ const server = http.createServer(async (req, res) => {
             index: 0,
             message: {
               role: "assistant",
-              content: "<entities>\n</entities>\n<relationships>\n</relationships>"
+              content: lockedContent
             },
             finish_reason: "stop"
           }
@@ -1045,7 +1098,9 @@ const server = http.createServer(async (req, res) => {
   }
 
   if (!isSummarize && isGraphExtraction && allUserText.includes("DIRECT_GRAPH_XML")) {
-    const xmlMatch = allUserText.match(/<entities>[\s\S]*?<\/relationships>/);
+    const xmlMatch = allUserText.match(
+      /<temporal_graph>[\s\S]*?<\/temporal_graph>|<entities>[\s\S]*?<\/relationships>/
+    );
     if (xmlMatch) {
       res.writeHead(200, { "Content-Type": "application/json" });
       res.end(
@@ -1073,9 +1128,10 @@ const server = http.createServer(async (req, res) => {
   for (const target of selectedTargets) {
     if (isCoolingDown(target)) continue;
     try {
+      const targetSanitized = sanitizeForTarget(parsed, target.maxChars || 12000);
       const payload = {
         ...(target.extraPayload || {}),
-        ...sanitized,
+        ...targetSanitized,
         model: target.model
       };
       const controller = new AbortController();
@@ -1131,7 +1187,7 @@ const isMain =
   Boolean(process.argv[1]) && path.resolve(process.argv[1]) === fileURLToPath(import.meta.url);
 if (isMain) {
   server.listen(PORT, "127.0.0.1", () => {
-    console.log(`Smart AI Router v4.1 listening on http://127.0.0.1:${PORT}`);
+    console.log(`Smart AI Router v4.3 listening on http://127.0.0.1:${PORT}`);
   });
 }
 
@@ -1143,6 +1199,9 @@ export {
   inspectAndCleanResponse,
   buildLocalExtractiveFallback,
   selectTargetsForFormat,
+  computeCooldownMs,
+  sanitizeForTarget,
+  detectExpectedFormat,
   TARGETS,
   FAST_MODEL_ORDER,
   ACCURACY_MODEL_ORDER

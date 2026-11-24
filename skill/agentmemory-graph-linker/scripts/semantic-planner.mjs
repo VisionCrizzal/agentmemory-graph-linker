@@ -22,7 +22,7 @@ import {
   triggerSnapshotRebuild as compactorRebuildSnapshot
 } from "./edge-compactor.mjs";
 
-export const PLANNER_VERSION = "4.1";
+export const PLANNER_VERSION = "4.3";
 
 const HOME = os.homedir();
 const DEFAULT_AGENTMEMORY_DIR =
@@ -1535,6 +1535,13 @@ export async function applySemanticMergePlan(deps, planItems, options = {}) {
       engine.kvDelete("mem:graph:nodes", mergeNode.id),
       engine.kvDelete("mem:graph:node-degree", mergeNode.id),
       engine.kvDelete("mem:graph:name-index", `${mergeNode.type}|${mergeNode.name}`).catch(() => {}),
+      engine.kvDelete("mem:graph:membership", JSON.stringify(["adjacency", mergeNode.id])).catch(() => {}),
+      engine
+        .kvDelete(
+          "mem:graph:membership",
+          JSON.stringify(["mem:graph:name-index", `${mergeNode.type}|${mergeNode.name}`])
+        )
+        .catch(() => {}),
       engine.kvDelete("mem:graph:membership", mergeNode.id).catch(() => {}),
       ...matchingFacets.map((f) => engine.kvDelete("mem:facets", f.id).catch(() => {}))
     ]);

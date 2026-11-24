@@ -1,6 +1,6 @@
 #!/usr/bin/env node
 /**
- * AgentMemory Knowledge Graph Linker, Beautifier, Cleaner, Deduplicator & Healer (v4.1)
+ * AgentMemory Knowledge Graph Linker, Beautifier, Cleaner, Deduplicator & Healer (v4.3)
  * Hybrid Neuro-Symbolic / Verification-First & Token-Efficient Graph Toolkit for Antigravity
  *
  * Usage:
@@ -12,7 +12,9 @@
  *   node graph-linker.mjs --dedup  [--auto-safe] [--quiet|--json]
  *   node graph-linker.mjs --rename "<old_name_or_id>" "<new_name>" [--type <new_type>]
  *   node graph-linker.mjs --prune  [--days 14] [--include-stale] [--include-hallucinations]
- *   node graph-linker.mjs --restore "<node_name_or_id|--last|--list>"
+ *   node graph-linker.mjs --restore "<node_or_edge_id_or_name|--last|--list>" [--from-archive]
+ *   node graph-linker.mjs --graveyard-compact [--days 14] [--dry-run] [--quiet|--json]
+ *   node graph-linker.mjs --reclaim-dead [--dry-run] [--quiet|--json]
  *   node graph-linker.mjs --optimize-ram
  *   node graph-linker.mjs --beautify
  *   node graph-linker.mjs --delete "<node_name_or_id>" ["<more_names_or_ids>..."]
@@ -21,8 +23,8 @@
  *   node graph-linker.mjs --dump
  *   node graph-linker.mjs --apply '<json_relations_array_or_filepath>'
  *   node graph-linker.mjs --auto
- *   node graph-linker.mjs --simulate-budget [--limit N] [--target-reads N] [--quiet|--json]
- *   node graph-linker.mjs --compact-edges [--apply] [--target-reads N] [--limit N] [--quiet|--json]
+ *   node graph-linker.mjs --simulate-budget [--limit N] [--target-reads N] [--global] [--quiet|--json]
+ *   node graph-linker.mjs --compact-edges [--apply] [--global] [--target-reads N] [--limit N] [--quiet|--json]
  *   node graph-linker.mjs --suggest-merges [--limit N] [--min-score S] [--same-type-only] [--auto-safe] [--clusters-only] [--full] [--minify]
  *   node graph-linker.mjs --merge-plan '<json_or_file>' [--auto-safe] [--dry-run] [--quiet|--json]
  *   node graph-linker.mjs --suggest-links [--limit N] [--pair-mode] [--full] [--minify]
@@ -36,7 +38,9 @@ import path from "node:path";
 import os from "node:os";
 import { createHash } from "node:crypto";
 import { fileURLToPath } from "node:url";
+import { gzipSync, gunzipSync } from "node:zlib";
 import {
+  estimateSubgraphReadCost,
   runBudgetSimulation,
   compactRedundantEdges
 } from "./edge-compactor.mjs";
@@ -48,7 +52,7 @@ import {
   runApplyAndCompactCycle
 } from "./semantic-planner.mjs";
 
-const VERSION = "4.1";
+const VERSION = "4.3";
 
 const USAGE_TEXT = `AgentMemory Graph Linker v${VERSION}
 Usage:
@@ -60,7 +64,9 @@ Usage:
   node graph-linker.mjs --dedup  [--auto-safe] [--quiet|--json]
   node graph-linker.mjs --rename "<old_name_or_id>" "<new_name>" [--type <new_type>]
   node graph-linker.mjs --prune  [--days 14] [--include-stale] [--include-hallucinations]
-  node graph-linker.mjs --restore "<node_name_or_id|--last|--list>"
+  node graph-linker.mjs --restore "<node_or_edge_id_or_name|--last|--list>" [--from-archive]
+  node graph-linker.mjs --graveyard-compact [--days 14] [--dry-run] [--quiet|--json]
+  node graph-linker.mjs --reclaim-dead [--dry-run] [--quiet|--json]
   node graph-linker.mjs --optimize-ram
   node graph-linker.mjs --beautify
   node graph-linker.mjs --delete "<node_name_or_id>" ["<more_names_or_ids>..."]
@@ -69,8 +75,8 @@ Usage:
   node graph-linker.mjs --dump
   node graph-linker.mjs --apply '<json_relations_array_or_filepath>'
   node graph-linker.mjs --auto
-  node graph-linker.mjs --simulate-budget [--limit N] [--target-reads N] [--quiet|--json]
-  node graph-linker.mjs --compact-edges [--apply] [--target-reads N] [--limit N] [--quiet|--json]
+  node graph-linker.mjs --simulate-budget [--limit N] [--target-reads N] [--global] [--quiet|--json]
+  node graph-linker.mjs --compact-edges [--apply] [--global] [--target-reads N] [--limit N] [--quiet|--json]
   node graph-linker.mjs --suggest-merges [--limit N] [--min-score S] [--same-type-only] [--auto-safe] [--clusters-only] [--full] [--minify]
   node graph-linker.mjs --merge-plan '<json_or_file>' [--auto-safe] [--dry-run] [--quiet|--json]
   node graph-linker.mjs --suggest-links [--limit N] [--pair-mode] [--full] [--minify]
@@ -90,13 +96,43 @@ const III_NAMESPACE = process.env.AGENTMEMORY_NAMESPACE || "agentmemory-3111";
 const III_SDK_PATH =
   "/usr/local/lib/node_modules/@agentmemory/agentmemory/node_modules/iii-sdk/dist/index.mjs";
 
-const LOG_PATHS = [
-  path.join(AGENTMEMORY_DIR, "mcp-crash.log"),
-  path.join(AGENTMEMORY_DIR, "mcp-crash.log.1"),
-  path.join(os.tmpdir(), "agentmemory-mcp-crash.log"),
-  path.join(HOME, "Library", "Logs", "agentmemory.error.log"),
-  path.join(HOME, "Library", "Logs", "agentmemory.log")
-];
+function getLogPaths() {
+  const paths = new Set([
+    path.join(AGENTMEMORY_DIR, "mcp-crash.log"),
+    path.join(AGENTMEMORY_DIR, "mcp-crash.log.1"),
+    path.join(os.tmpdir(), "agentmemory-mcp-crash.log"),
+    path.join(HOME, "Library", "Logs", "agentmemory.error.log"),
+    path.join(HOME, "Library", "Logs", "agentmemory.log"),
+    path.join(HOME, "Library", "Logs", "smart-router.log"),
+    path.join(AGENTMEMORY_DIR, "compose-3111.log")
+  ]);
+
+  const composeStateDir = path.join(HOME, "Library", "Application Support", "agentmemory", "compose-state");
+  try {
+    if (fs.existsSync(composeStateDir)) {
+      for (const entry of fs.readdirSync(composeStateDir)) {
+        const nsLog = path.join(composeStateDir, entry, III_NAMESPACE, "engine.log");
+        if (fs.existsSync(nsLog)) {
+          paths.add(nsLog);
+          continue;
+        }
+        const subDir = path.join(composeStateDir, entry);
+        try {
+          if (fs.statSync(subDir).isDirectory()) {
+            for (const sub of fs.readdirSync(subDir)) {
+              const candidate = path.join(subDir, sub, "engine.log");
+              if (fs.existsSync(candidate)) paths.add(candidate);
+            }
+          }
+        } catch {}
+      }
+    }
+  } catch {}
+
+  return Array.from(paths);
+}
+
+const LOG_PATHS = getLogPaths();
 
 function getSecret() {
   if (process.env.AGENTMEMORY_SECRET) return process.env.AGENTMEMORY_SECRET.trim();
@@ -358,6 +394,172 @@ const rootKey = (buildId, posting) => `${buildId}:root:${posting}`;
 const entryKey = (buildId, posting, id) => `${buildId}:entry:${posting}:${id}`;
 const countKey = (kind) =>
   kind === "node" ? "nodes" : kind === "edge" ? "edges" : "historyEdges";
+const membershipKey = (scope, key) => JSON.stringify([scope, key]);
+const INVENTORY_POSTINGS = new Set([
+  token("nodes", ""),
+  token("edges", ""),
+  token("historyEdges", "")
+]);
+
+async function listScopeWithFallback({ rawList, rawListKeys, rawGet, chunkSize = 24 }) {
+  try {
+    return await rawList();
+  } catch (err) {
+    const msg = `${err?.code || ""} ${err?.message || err || ""}`;
+    if (
+      !/payload_too_large|oversized|67108864/i.test(msg) ||
+      typeof rawListKeys !== "function" ||
+      typeof rawGet !== "function"
+    ) {
+      throw err;
+    }
+    const keys = (await rawListKeys()) || [];
+    const values = [];
+    const safeChunk = Math.max(1, Math.floor(chunkSize));
+    for (let i = 0; i < keys.length; i += safeChunk) {
+      const slice = keys.slice(i, i + safeChunk);
+      const batch = await Promise.all(slice.map((k) => rawGet(k)));
+      for (const val of batch) {
+        if (val !== null && val !== undefined) values.push(val);
+      }
+    }
+    return values;
+  }
+}
+
+function createApplyRetrievalRecord({ kvGet, kvSet, kvDelete }) {
+  /**
+   * Plans and applies an atomic create / update / delete in mem:graph:retrieval-data
+   * and mem:graph:retrieval-control.
+   * - input === null => deletes the record, unlinks all postings, and deletes empty non-inventory roots
+   * - input === object => upserts the record and diffs oldPostings vs newPostings
+   */
+  return async function applyRetrievalRecord(control, kind, id, input) {
+    const writes = new Map();
+    const read = async (key) =>
+      writes.has(key) ? writes.get(key) : await kvGet("mem:graph:retrieval-data", key);
+    const put = (key, value) => writes.set(key, value);
+
+    const rKey = recordKey(control.buildId, kind, id);
+    const before = await read(rKey);
+    const after =
+      input === null || input === undefined ? null : projectRecord(kind, id, input);
+    const memberId = hash(id);
+
+    const editPosting = async (posting, add) => {
+      const rId = rootKey(control.buildId, posting);
+      const iId = entryKey(control.buildId, posting, memberId);
+      const root = (await read(rId)) ?? { head: null, count: 0 };
+      const saved = await read(iId);
+
+      if (add) {
+        if (saved) return;
+        if (root.head) {
+          const headId = entryKey(control.buildId, posting, root.head);
+          const head = await read(headId);
+          if (head) put(headId, { ...head, previous: memberId });
+        }
+        put(iId, { id, previous: null, next: root.head });
+        put(rId, { head: memberId, count: (root.count || 0) + 1 });
+      } else {
+        if (!saved) return;
+        if (saved.previous) {
+          const previousId = entryKey(control.buildId, posting, saved.previous);
+          const previous = await read(previousId);
+          if (previous) put(previousId, { ...previous, next: saved.next });
+        } else {
+          root.head = saved.next;
+        }
+        if (saved.next) {
+          const nextId = entryKey(control.buildId, posting, saved.next);
+          const next = await read(nextId);
+          if (next) put(nextId, { ...next, previous: saved.previous });
+        }
+        put(iId, null);
+        const nextCount = Math.max(0, (root.count || 0) - 1);
+        if (nextCount === 0 && root.head === null && !INVENTORY_POSTINGS.has(posting)) {
+          put(rId, null);
+        } else {
+          put(rId, { head: root.head, count: nextCount });
+        }
+      }
+    };
+
+    const oldPostings = new Set(before?.postings ?? []);
+    const newPostings = new Set(after?.postings ?? []);
+    for (const posting of oldPostings) {
+      if (!newPostings.has(posting)) await editPosting(posting, false);
+    }
+    for (const posting of newPostings) {
+      if (!oldPostings.has(posting)) await editPosting(posting, true);
+    }
+    put(rKey, after);
+
+    const { pending: _, ...clean } = control;
+    const next = {
+      ...clean,
+      revision: (control.revision || 0) + 1,
+      updatedAt: new Date().toISOString()
+    };
+    const counted = (row) => Boolean(row && (kind !== "edge" || row.isLatest !== false));
+    const cKey = countKey(kind);
+    next[cKey] = Math.max(
+      0,
+      (next[cKey] || 0) + Number(counted(after?.row)) - Number(counted(before?.row))
+    );
+    next.incompleteRecords = Math.max(
+      0,
+      (next.incompleteRecords || 0) +
+        Number(Boolean(after?.incomplete)) -
+        Number(Boolean(before?.incomplete))
+    );
+
+    if (kind !== "history") {
+      const field = kind === "node" ? "nodesByType" : "edgesByType";
+      const known = kind === "node" ? CONTROL_NODE_TYPES : CONTROL_EDGE_TYPES;
+      next[field] = { ...(control[field] || {}) };
+      for (const [row, amount] of [
+        [before?.row, -1],
+        [after?.row, 1]
+      ]) {
+        if (!row || !counted(row)) continue;
+        const type = known.has(row.type) ? row.type : "other";
+        next[field][type] = (next[field][type] ?? 0) + amount;
+        if (!next[field][type] || next[field][type] <= 0) delete next[field][type];
+        if (type === "other") next.otherTypes = Math.max(0, (next.otherTypes || 0) + amount);
+      }
+    }
+
+    // Flush distinct writes in parallel batches of 24
+    const entries = Array.from(writes.entries());
+    for (let i = 0; i < entries.length; i += 24) {
+      const chunk = entries.slice(i, i + 24);
+      await Promise.all(
+        chunk.map(([k, v]) =>
+          v === null
+            ? kvDelete("mem:graph:retrieval-data", k)
+            : kvSet("mem:graph:retrieval-data", k, v)
+        )
+      );
+    }
+    await kvSet("mem:graph:retrieval-control", "current", next);
+    return { next, writesCount: entries.length };
+  };
+}
+
+async function deleteNodeMembershipKeys(engine, node) {
+  if (!node || !node.id || typeof engine?.kvDelete !== "function") return;
+  await Promise.all([
+    engine.kvDelete("mem:graph:membership", membershipKey("adjacency", node.id)).catch(() => {}),
+    engine
+      .kvDelete(
+        "mem:graph:membership",
+        membershipKey("mem:graph:name-index", `${node.type}|${node.name}`)
+      )
+      .catch(() => {}),
+    engine.kvDelete("mem:graph:membership", node.id).catch(() => {})
+  ]);
+}
 
 function projectRecord(kind, id, input) {
   if (input === null || input === undefined) return null;
@@ -605,127 +807,29 @@ async function createGraphKvEngine(workerLabel = "graph-linker-v4", options = {}
       payload: { scope: resolveScope(scope), key }
     });
 
-  const kvList = (scope) =>
-    worker.trigger({
+  const kvListKeys = async (scope) => {
+    const res = await worker.trigger({
       namespace: III_NAMESPACE,
-      function_id: "state::list",
+      function_id: "state::list_keys",
       payload: { scope: resolveScope(scope) }
     });
+    if (Array.isArray(res)) return res;
+    return Array.isArray(res?.keys) ? res.keys : [];
+  };
 
-  /**
-   * Plans and applies an atomic create / update / delete in mem:graph:retrieval-data
-   * and mem:graph:retrieval-control.
-   * - input === null => deletes the record and unlinks all postings
-   * - input === object => upserts the record and diffs oldPostings vs newPostings
-   */
-  async function applyRetrievalRecord(control, kind, id, input) {
-    const writes = new Map();
-    const read = async (key) =>
-      writes.has(key) ? writes.get(key) : await kvGet("mem:graph:retrieval-data", key);
-    const put = (key, value) => writes.set(key, value);
+  const kvList = (scope) =>
+    listScopeWithFallback({
+      rawList: () =>
+        worker.trigger({
+          namespace: III_NAMESPACE,
+          function_id: "state::list",
+          payload: { scope: resolveScope(scope) }
+        }),
+      rawListKeys: () => kvListKeys(scope),
+      rawGet: (key) => kvGet(scope, key)
+    });
 
-    const rKey = recordKey(control.buildId, kind, id);
-    const before = await read(rKey);
-    const after =
-      input === null || input === undefined
-        ? { row: null, postings: [], incomplete: false }
-        : projectRecord(kind, id, input);
-    const memberId = hash(id);
-
-    const editPosting = async (posting, add) => {
-      const rId = rootKey(control.buildId, posting);
-      const iId = entryKey(control.buildId, posting, memberId);
-      const root = (await read(rId)) ?? { head: null, count: 0 };
-      const saved = await read(iId);
-
-      if (add) {
-        if (saved) return;
-        if (root.head) {
-          const headId = entryKey(control.buildId, posting, root.head);
-          const head = await read(headId);
-          if (head) put(headId, { ...head, previous: memberId });
-        }
-        put(iId, { id, previous: null, next: root.head });
-        put(rId, { head: memberId, count: root.count + 1 });
-      } else {
-        if (!saved) return;
-        if (saved.previous) {
-          const previousId = entryKey(control.buildId, posting, saved.previous);
-          const previous = await read(previousId);
-          if (previous) put(previousId, { ...previous, next: saved.next });
-        } else {
-          root.head = saved.next;
-        }
-        if (saved.next) {
-          const nextId = entryKey(control.buildId, posting, saved.next);
-          const next = await read(nextId);
-          if (next) put(nextId, { ...next, previous: saved.previous });
-        }
-        put(iId, null);
-        put(rId, { head: root.head, count: Math.max(0, root.count - 1) });
-      }
-    };
-
-    const oldPostings = new Set(before?.postings ?? []);
-    const newPostings = new Set(after?.postings ?? []);
-    for (const posting of oldPostings) {
-      if (!newPostings.has(posting)) await editPosting(posting, false);
-    }
-    for (const posting of newPostings) {
-      if (!oldPostings.has(posting)) await editPosting(posting, true);
-    }
-    put(rKey, after);
-
-    const { pending: _, ...clean } = control;
-    const next = {
-      ...clean,
-      revision: control.revision + 1,
-      updatedAt: new Date().toISOString()
-    };
-    const counted = (row) => Boolean(row && (kind !== "edge" || row.isLatest !== false));
-    const cKey = countKey(kind);
-    next[cKey] = Math.max(
-      0,
-      next[cKey] + Number(counted(after?.row)) - Number(counted(before?.row))
-    );
-    next.incompleteRecords = Math.max(
-      0,
-      next.incompleteRecords +
-        Number(Boolean(after?.incomplete)) -
-        Number(Boolean(before?.incomplete))
-    );
-
-    if (kind !== "history") {
-      const field = kind === "node" ? "nodesByType" : "edgesByType";
-      const known = kind === "node" ? CONTROL_NODE_TYPES : CONTROL_EDGE_TYPES;
-      next[field] = { ...control[field] };
-      for (const [row, amount] of [
-        [before?.row, -1],
-        [after?.row, 1]
-      ]) {
-        if (!row || !counted(row)) continue;
-        const type = known.has(row.type) ? row.type : "other";
-        next[field][type] = (next[field][type] ?? 0) + amount;
-        if (!next[field][type] || next[field][type] <= 0) delete next[field][type];
-        if (type === "other") next.otherTypes = Math.max(0, next.otherTypes + amount);
-      }
-    }
-
-    // Flush distinct writes in parallel batches of 24
-    const entries = Array.from(writes.entries());
-    for (let i = 0; i < entries.length; i += 24) {
-      const chunk = entries.slice(i, i + 24);
-      await Promise.all(
-        chunk.map(([k, v]) =>
-          v === null
-            ? kvDelete("mem:graph:retrieval-data", k)
-            : kvSet("mem:graph:retrieval-data", k, v)
-        )
-      );
-    }
-    await kvSet("mem:graph:retrieval-control", "current", next);
-    return { next, writesCount: entries.length };
-  }
+  const applyRetrievalRecord = createApplyRetrievalRecord({ kvGet, kvSet, kvDelete });
 
   return {
     worker,
@@ -735,27 +839,19 @@ async function createGraphKvEngine(workerLabel = "graph-linker-v4", options = {}
     kvSet,
     kvDelete,
     kvList,
+    kvListKeys,
     applyRetrievalRecord
   };
 }
 
 /**
- * Cold Graveyard Helpers (~/.agentmemory/graveyard.jsonl)
+ * Cold Graveyard Helpers (~/.agentmemory/graveyard.jsonl & graveyard-archive-*.jsonl.gz)
  */
-function appendToGraveyard(entries) {
-  if (!entries || !entries.length) return 0;
-  fs.mkdirSync(path.dirname(GRAVEYARD_PATH), { recursive: true });
-  const lines = entries.map((e) => JSON.stringify(e)).join("\n") + "\n";
-  fs.appendFileSync(GRAVEYARD_PATH, lines, "utf8");
-  return entries.length;
-}
-
-function readGraveyard() {
-  if (!fs.existsSync(GRAVEYARD_PATH)) return [];
-  const raw = fs.readFileSync(GRAVEYARD_PATH, "utf8").trim();
-  if (!raw) return [];
+function parseJsonlText(raw) {
+  const trimmedRaw = String(raw || "").trim();
+  if (!trimmedRaw) return [];
   const items = [];
-  for (const line of raw.split("\n")) {
+  for (const line of trimmedRaw.split("\n")) {
     const trimmed = line.trim();
     if (!trimmed) continue;
     try {
@@ -765,17 +861,213 @@ function readGraveyard() {
   return items;
 }
 
-function writeGraveyard(items) {
-  fs.mkdirSync(path.dirname(GRAVEYARD_PATH), { recursive: true });
-  if (!items.length) {
-    fs.writeFileSync(GRAVEYARD_PATH, "", "utf8");
-    return;
+function appendToGraveyard(entries, graveyardPath = GRAVEYARD_PATH) {
+  if (!entries || !entries.length) return 0;
+  fs.mkdirSync(path.dirname(graveyardPath), { recursive: true });
+  const lines = entries.map((e) => JSON.stringify(e)).join("\n") + "\n";
+  fs.appendFileSync(graveyardPath, lines, "utf8");
+  return entries.length;
+}
+
+function readGraveyard(graveyardPath = GRAVEYARD_PATH) {
+  if (!fs.existsSync(graveyardPath)) return [];
+  return parseJsonlText(fs.readFileSync(graveyardPath, "utf8"));
+}
+
+function writeGraveyard(items, graveyardPath = GRAVEYARD_PATH) {
+  fs.mkdirSync(path.dirname(graveyardPath), { recursive: true });
+  const tmpPath = `${graveyardPath}.tmp-${process.pid}-${Date.now()}`;
+  const body = items.length ? items.map((e) => JSON.stringify(e)).join("\n") + "\n" : "";
+  fs.writeFileSync(tmpPath, body, "utf8");
+  fs.renameSync(tmpPath, graveyardPath);
+}
+
+function listGraveyardArchivePaths(graveyardDir = path.dirname(GRAVEYARD_PATH)) {
+  if (!fs.existsSync(graveyardDir)) return [];
+  return fs
+    .readdirSync(graveyardDir)
+    .filter((name) => /^graveyard-archive-.+\.jsonl\.gz$/.test(name))
+    .sort()
+    .map((name) => path.join(graveyardDir, name));
+}
+
+function readArchivedGraveyardEntries(graveyardDir = path.dirname(GRAVEYARD_PATH)) {
+  const archivePaths = listGraveyardArchivePaths(graveyardDir);
+  const all = [];
+  for (const archivePath of archivePaths) {
+    try {
+      const text = gunzipSync(fs.readFileSync(archivePath)).toString("utf8");
+      for (const item of parseJsonlText(text)) {
+        if (item && typeof item === "object") {
+          Object.defineProperty(item, "_archiveFile", {
+            value: archivePath,
+            enumerable: false,
+            configurable: true
+          });
+        }
+        all.push(item);
+      }
+    } catch {}
   }
-  fs.writeFileSync(
-    GRAVEYARD_PATH,
-    items.map((e) => JSON.stringify(e)).join("\n") + "\n",
-    "utf8"
-  );
+  return all;
+}
+
+function writeArchivedGraveyardFile(archivePath, items) {
+  fs.mkdirSync(path.dirname(archivePath), { recursive: true });
+  const tmpPath = `${archivePath}.tmp-${process.pid}-${Date.now()}`;
+  if (!items.length) {
+    if (fs.existsSync(archivePath)) fs.unlinkSync(archivePath);
+    return 0;
+  }
+  const body = Buffer.from(items.map((e) => JSON.stringify(e)).join("\n") + "\n", "utf8");
+  const compressed = gzipSync(body, { level: 9 });
+  fs.writeFileSync(tmpPath, compressed);
+  fs.renameSync(tmpPath, archivePath);
+  return compressed.length;
+}
+
+function compactGraveyardFile({ graveyardPath = GRAVEYARD_PATH, days = 14, dryRun = false } = {}) {
+  const safeDays = Math.max(0, Number.isFinite(Number(days)) ? Number(days) : 14);
+  const archiveDir = path.dirname(graveyardPath);
+  if (!fs.existsSync(graveyardPath)) {
+    return {
+      status: dryRun ? "dry_run" : "nothing_to_compact",
+      dryRun,
+      days: safeDays,
+      graveyardFile: graveyardPath,
+      totalBefore: 0,
+      hotKeptCount: 0,
+      archivedCount: 0,
+      bytesBefore: 0,
+      hotBytesAfter: 0,
+      archiveBytesWritten: 0,
+      totalBytesAfter: 0,
+      savingsPercent: 0,
+      archiveFiles: listGraveyardArchivePaths(archiveDir).map((p) => path.basename(p))
+    };
+  }
+
+  const raw = fs.readFileSync(graveyardPath, "utf8");
+  const bytesBefore = Buffer.byteLength(raw, "utf8");
+  const rawLines = raw
+    .split("\n")
+    .map((l) => l.trim())
+    .filter(Boolean);
+  const cutoffMs = Date.now() - safeDays * 24 * 60 * 60 * 1000;
+
+  const hotLines = [];
+  const toArchiveByMonth = new Map();
+  let archivedCount = 0;
+
+  for (const line of rawLines) {
+    let entry;
+    try {
+      entry = JSON.parse(line);
+    } catch {
+      hotLines.push(line);
+      continue;
+    }
+    const ts = Date.parse(entry?.archivedAt || "");
+    const shouldArchive = safeDays === 0 ? true : Number.isFinite(ts) && ts < cutoffMs;
+    if (!shouldArchive) {
+      hotLines.push(line);
+      continue;
+    }
+    const monthMatch =
+      typeof entry?.archivedAt === "string" ? entry.archivedAt.match(/^(\d{4}-\d{2})/) : null;
+    const monthKey = monthMatch ? monthMatch[1] : "unknown";
+    if (!toArchiveByMonth.has(monthKey)) toArchiveByMonth.set(monthKey, []);
+    toArchiveByMonth.get(monthKey).push(line);
+    archivedCount += 1;
+  }
+
+  const hotText = hotLines.length ? hotLines.join("\n") + "\n" : "";
+  const hotBytesAfter = Buffer.byteLength(hotText, "utf8");
+
+  if (archivedCount === 0) {
+    return {
+      status: dryRun ? "dry_run" : "nothing_to_compact",
+      dryRun,
+      days: safeDays,
+      graveyardFile: graveyardPath,
+      totalBefore: rawLines.length,
+      hotKeptCount: hotLines.length,
+      archivedCount: 0,
+      bytesBefore,
+      hotBytesAfter: bytesBefore,
+      archiveBytesWritten: 0,
+      totalBytesAfter: bytesBefore,
+      savingsPercent: 0,
+      archiveFiles: listGraveyardArchivePaths(archiveDir).map((p) => path.basename(p))
+    };
+  }
+
+  let archiveBytesWritten = 0;
+  const affectedArchiveFiles = [];
+  for (const [monthKey, monthLines] of Array.from(toArchiveByMonth.entries()).sort()) {
+    const archivePath = path.join(archiveDir, `graveyard-archive-${monthKey}.jsonl.gz`);
+    affectedArchiveFiles.push(path.basename(archivePath));
+    let existingLines = [];
+    if (fs.existsSync(archivePath)) {
+      try {
+        existingLines = gunzipSync(fs.readFileSync(archivePath))
+          .toString("utf8")
+          .split("\n")
+          .map((l) => l.trim())
+          .filter(Boolean);
+      } catch {}
+    }
+    const seen = new Set(existingLines);
+    const mergedLines = [...existingLines];
+    for (const l of monthLines) {
+      if (!seen.has(l)) {
+        seen.add(l);
+        mergedLines.push(l);
+      }
+    }
+    const payloadBuf = Buffer.from(mergedLines.join("\n") + "\n", "utf8");
+    const gzBuf = gzipSync(payloadBuf, { level: 9 });
+    archiveBytesWritten += gzBuf.length;
+    if (!dryRun) {
+      fs.mkdirSync(archiveDir, { recursive: true });
+      const tmpArchive = `${archivePath}.tmp-${process.pid}-${Date.now()}`;
+      fs.writeFileSync(tmpArchive, gzBuf);
+      fs.renameSync(tmpArchive, archivePath);
+    }
+  }
+
+  if (!dryRun) {
+    const tmpHot = `${graveyardPath}.tmp-${process.pid}-${Date.now()}`;
+    fs.writeFileSync(tmpHot, hotText, "utf8");
+    fs.renameSync(tmpHot, graveyardPath);
+  }
+
+  const totalBytesAfter = hotBytesAfter + archiveBytesWritten;
+  const savingsPercent =
+    bytesBefore > 0
+      ? Number((((bytesBefore - totalBytesAfter) / bytesBefore) * 100).toFixed(1))
+      : 0;
+
+  return {
+    status: dryRun ? "dry_run" : "compacted",
+    dryRun,
+    days: safeDays,
+    graveyardFile: graveyardPath,
+    totalBefore: rawLines.length,
+    hotKeptCount: hotLines.length,
+    archivedCount,
+    bytesBefore,
+    hotBytesAfter,
+    archiveBytesWritten,
+    totalBytesAfter,
+    savingsPercent,
+    archiveFiles: Array.from(
+      new Set([
+        ...listGraveyardArchivePaths(archiveDir).map((p) => path.basename(p)),
+        ...affectedArchiveFiles
+      ])
+    ).sort()
+  };
 }
 
 /**
@@ -1407,7 +1699,7 @@ async function executeDeduplication(engine, precomputedAudit = null) {
         engine.kvDelete("mem:graph:nodes", dup.id),
         engine.kvDelete("mem:graph:node-degree", dup.id),
         engine.kvDelete("mem:graph:name-index", `${dup.type}|${dup.name}`),
-        engine.kvDelete("mem:graph:membership", dup.id).catch(() => {})
+        deleteNodeMembershipKeys(engine, dup)
       ]);
       nodeById.delete(dup.id);
       mergedDuplicateNodesCount += 1;
@@ -1497,178 +1789,249 @@ async function runRename(args) {
   const newName = unescapeXml(newNameRaw).trim();
 
   const engine = await createGraphKvEngine("graph-linker-rename");
-  const [allNodesRaw, allEdgesRaw] = await Promise.all([
-    engine.kvList("mem:graph:nodes"),
-    engine.kvList("mem:graph:edges")
-  ]);
-  const allNodes = (allNodesRaw || []).filter((n) => n && n.id);
-  const allEdges = (allEdgesRaw || []).filter((e) => e && e.id);
-
-  const sourceNode =
-    allNodes.find((n) => n.id === targetQuery) ||
-    allNodes.find((n) => n.name === targetQuery) ||
-    allNodes.find(
-      (n) => String(n.name || "").toLowerCase() === targetQuery.toLowerCase()
-    );
-
-  if (!sourceNode) {
-    console.log(
-      JSON.stringify(
-        { status: "not_found", query: targetQuery, message: "Target node not found." },
-        null,
-        2
-      )
-    );
-    process.exit(0);
-  }
-
-  const newType = requestedType || sourceNode.type;
-  let control = await engine.kvGet("mem:graph:retrieval-control", "current");
-
-  // Check if another node already has (newType, newName)
-  const existingTarget = allNodes.find(
-    (n) =>
-      n.id !== sourceNode.id &&
-      n.type === newType &&
-      unescapeXml(n.name || "").trim().toLowerCase() === newName.toLowerCase()
-  );
-
-  if (existingTarget) {
-    // Collision -> Perform Atomic Merge of sourceNode into existingTarget!
-    const incidentEdges = allEdges.filter(
-      (e) => e.sourceNodeId === sourceNode.id || e.targetNodeId === sourceNode.id
-    );
-    appendToGraveyard([
-      {
-        archivedAt: new Date().toISOString(),
-        reason: "rename_merged_into_existing",
-        mergedIntoId: existingTarget.id,
-        mergedIntoName: newName,
-        node: sourceNode,
-        incidentEdges,
-        facets: []
-      }
+  try {
+    const [allNodesRaw, allEdgesRaw] = await Promise.all([
+      engine.kvList("mem:graph:nodes"),
+      engine.kvList("mem:graph:edges")
     ]);
+    const allNodes = (allNodesRaw || []).filter((n) => n && n.id);
+    const allEdges = (allEdgesRaw || []).filter((e) => e && e.id);
 
-    const targetEdges = allEdges.filter(
-      (e) =>
-        e.sourceNodeId === existingTarget.id || e.targetNodeId === existingTarget.id
-    );
-    const seenEdgeKeys = new Set(
-      targetEdges.map((e) => `${e.sourceNodeId}|${e.targetNodeId}|${e.type}`)
-    );
+    const sourceNode =
+      allNodes.find((n) => n.id === targetQuery) ||
+      allNodes.find((n) => n.name === targetQuery) ||
+      allNodes.find(
+        (n) => String(n.name || "").toLowerCase() === targetQuery.toLowerCase()
+      );
 
-    let repointed = 0;
-    let deletedRedundant = 0;
-    for (const edge of incidentEdges) {
-      const newSourceId =
-        edge.sourceNodeId === sourceNode.id ? existingTarget.id : edge.sourceNodeId;
-      const newTargetId =
-        edge.targetNodeId === sourceNode.id ? existingTarget.id : edge.targetNodeId;
-      const newKey = `${newSourceId}|${newTargetId}|${edge.type}`;
-
-      if (newSourceId === newTargetId || seenEdgeKeys.has(newKey)) {
-        const { next } = await engine.applyRetrievalRecord(
-          control,
-          "edge",
-          edge.id,
-          null
-        );
-        control = next;
-        await Promise.all([
-          engine.kvDelete("mem:graph:edges", edge.id),
-          engine.kvDelete(
-            "mem:graph:edge-key",
-            `${edge.sourceNodeId}|${edge.targetNodeId}|${edge.type}`
-          ),
-          engine.kvDelete("mem:graph:edge-history", edge.id).catch(() => {})
-        ]);
-        deletedRedundant += 1;
-      } else {
-        seenEdgeKeys.add(newKey);
-        await engine.kvDelete(
-          "mem:graph:edge-key",
-          `${edge.sourceNodeId}|${edge.targetNodeId}|${edge.type}`
-        );
-        const updatedEdge = {
-          ...edge,
-          sourceNodeId: newSourceId,
-          targetNodeId: newTargetId,
-          updatedAt: new Date().toISOString()
-        };
-        await Promise.all([
-          engine.kvSet("mem:graph:edges", edge.id, updatedEdge),
-          engine.kvSet("mem:graph:edge-key", newKey, edge.id)
-        ]);
-        const { next } = await engine.applyRetrievalRecord(
-          control,
-          "edge",
-          edge.id,
-          updatedEdge
-        );
-        control = next;
-        repointed += 1;
-      }
+    if (!sourceNode) {
+      console.log(
+        JSON.stringify(
+          { status: "not_found", query: targetQuery, message: "Target node not found." },
+          null,
+          2
+        )
+      );
+      return;
     }
 
-    // Delete sourceNode across 5 layers
-    const { next: afterDel } = await engine.applyRetrievalRecord(
+    const newType = requestedType || sourceNode.type;
+    let control = await engine.kvGet("mem:graph:retrieval-control", "current");
+
+    // Check if another node already has (newType, newName)
+    const existingTarget = allNodes.find(
+      (n) =>
+        n.id !== sourceNode.id &&
+        n.type === newType &&
+        unescapeXml(n.name || "").trim().toLowerCase() === newName.toLowerCase()
+    );
+
+    if (existingTarget) {
+      // Collision -> Perform Atomic Merge of sourceNode into existingTarget!
+      const incidentEdges = allEdges.filter(
+        (e) => e.sourceNodeId === sourceNode.id || e.targetNodeId === sourceNode.id
+      );
+      appendToGraveyard([
+        {
+          archivedAt: new Date().toISOString(),
+          reason: "rename_merged_into_existing",
+          mergedIntoId: existingTarget.id,
+          mergedIntoName: newName,
+          node: sourceNode,
+          incidentEdges,
+          facets: []
+        }
+      ]);
+
+      const targetEdges = allEdges.filter(
+        (e) =>
+          e.sourceNodeId === existingTarget.id || e.targetNodeId === existingTarget.id
+      );
+      const seenEdgeKeys = new Set(
+        targetEdges.map((e) => `${e.sourceNodeId}|${e.targetNodeId}|${e.type}`)
+      );
+
+      let repointed = 0;
+      let deletedRedundant = 0;
+      const deletedEdgeIds = new Set();
+      const updatedEdgeById = new Map();
+      const affectedDegreeNodeIds = new Set([existingTarget.id]);
+
+      for (const edge of incidentEdges) {
+        const newSourceId =
+          edge.sourceNodeId === sourceNode.id ? existingTarget.id : edge.sourceNodeId;
+        const newTargetId =
+          edge.targetNodeId === sourceNode.id ? existingTarget.id : edge.targetNodeId;
+        const newKey = `${newSourceId}|${newTargetId}|${edge.type}`;
+        if (edge.sourceNodeId !== sourceNode.id) affectedDegreeNodeIds.add(edge.sourceNodeId);
+        if (edge.targetNodeId !== sourceNode.id) affectedDegreeNodeIds.add(edge.targetNodeId);
+
+        if (newSourceId === newTargetId || seenEdgeKeys.has(newKey)) {
+          const { next } = await engine.applyRetrievalRecord(
+            control,
+            "edge",
+            edge.id,
+            null
+          );
+          control = next;
+          await Promise.all([
+            engine.kvDelete("mem:graph:edges", edge.id),
+            engine.kvDelete(
+              "mem:graph:edge-key",
+              `${edge.sourceNodeId}|${edge.targetNodeId}|${edge.type}`
+            ),
+            engine.kvDelete("mem:graph:edge-history", edge.id).catch(() => {})
+          ]);
+          deletedEdgeIds.add(edge.id);
+          deletedRedundant += 1;
+        } else {
+          seenEdgeKeys.add(newKey);
+          await engine.kvDelete(
+            "mem:graph:edge-key",
+            `${edge.sourceNodeId}|${edge.targetNodeId}|${edge.type}`
+          );
+          const updatedEdge = {
+            ...edge,
+            sourceNodeId: newSourceId,
+            targetNodeId: newTargetId,
+            updatedAt: new Date().toISOString()
+          };
+          await Promise.all([
+            engine.kvSet("mem:graph:edges", edge.id, updatedEdge),
+            engine.kvSet("mem:graph:edge-key", newKey, edge.id)
+          ]);
+          const { next } = await engine.applyRetrievalRecord(
+            control,
+            "edge",
+            edge.id,
+            updatedEdge
+          );
+          control = next;
+          updatedEdgeById.set(edge.id, updatedEdge);
+          repointed += 1;
+        }
+      }
+
+      // Delete sourceNode across 5 layers
+      const { next: afterDel } = await engine.applyRetrievalRecord(
+        control,
+        "node",
+        sourceNode.id,
+        null
+      );
+      control = afterDel;
+      await Promise.all([
+        engine.kvDelete("mem:graph:nodes", sourceNode.id),
+        engine.kvDelete("mem:graph:node-degree", sourceNode.id),
+        engine.kvDelete(
+          "mem:graph:name-index",
+          `${sourceNode.type}|${sourceNode.name}`
+        ),
+        deleteNodeMembershipKeys(engine, sourceNode)
+      ]);
+
+      // Update existingTarget (bounded <= 24 observation IDs to stay under MAX_POSTINGS=192)
+      if (existingTarget.name !== newName) {
+        await engine.kvDelete(
+          "mem:graph:name-index",
+          `${existingTarget.type}|${existingTarget.name}`
+        );
+      }
+      const mergedObs = Array.from(
+        new Set([
+          ...(existingTarget.sourceObservationIds || []),
+          ...(sourceNode.sourceObservationIds || [])
+        ])
+      ).slice(-24);
+      const updatedTarget = {
+        ...existingTarget,
+        name: newName,
+        sourceObservationIds: mergedObs,
+        properties: {
+          ...(existingTarget.properties || {}),
+          occurrences:
+            (Number(existingTarget.properties?.occurrences) || 1) +
+            (Number(sourceNode.properties?.occurrences) || 1)
+        },
+        updatedAt: new Date().toISOString()
+      };
+      await Promise.all([
+        engine.kvSet("mem:graph:nodes", existingTarget.id, updatedTarget),
+        engine.kvSet(
+          "mem:graph:name-index",
+          `${updatedTarget.type}|${updatedTarget.name}`,
+          existingTarget.id
+        )
+      ]);
+      const { next: afterTarget } = await engine.applyRetrievalRecord(
+        control,
+        "node",
+        existingTarget.id,
+        updatedTarget
+      );
+      control = afterTarget;
+
+      // Recompute accurate global node degrees for existingTarget and affected neighbors
+      const degMap = new Map();
+      for (const e of allEdges) {
+        if (deletedEdgeIds.has(e.id) || e.stale) continue;
+        const activeEdge = updatedEdgeById.get(e.id) || e;
+        degMap.set(activeEdge.sourceNodeId, (degMap.get(activeEdge.sourceNodeId) || 0) + 1);
+        degMap.set(activeEdge.targetNodeId, (degMap.get(activeEdge.targetNodeId) || 0) + 1);
+      }
+      for (const nid of affectedDegreeNodeIds) {
+        if (nid === sourceNode.id) continue;
+        await engine.kvSet("mem:graph:node-degree", nid, degMap.get(nid) || 0);
+      }
+
+      await engine.worker.trigger({
+        namespace: III_NAMESPACE,
+        function_id: "mem::graph-snapshot-rebuild",
+        payload: { force: true }
+      });
+
+      console.log(
+        JSON.stringify(
+          {
+            status: "merged_into_existing",
+            fromNode: { id: sourceNode.id, oldName: sourceNode.name, oldType: sourceNode.type },
+            intoNode: { id: existingTarget.id, newName, type: existingTarget.type },
+            repointedEdges: repointed,
+            deletedRedundantEdges: deletedRedundant,
+            totalStoreNodes: control.nodes,
+            totalStoreEdges: control.edges
+          },
+          null,
+          2
+        )
+      );
+      return;
+    }
+
+    // Standard 5-Layer Atomic In-Place Rename
+    const oldName = sourceNode.name;
+    const oldType = sourceNode.type;
+    await engine.kvDelete("mem:graph:name-index", `${oldType}|${oldName}`);
+
+    const updatedNode = {
+      ...sourceNode,
+      name: newName,
+      type: newType,
+      updatedAt: new Date().toISOString()
+    };
+
+    await Promise.all([
+      engine.kvSet("mem:graph:nodes", sourceNode.id, updatedNode),
+      engine.kvSet("mem:graph:name-index", `${newType}|${newName}`, sourceNode.id)
+    ]);
+
+    const { next, writesCount } = await engine.applyRetrievalRecord(
       control,
       "node",
       sourceNode.id,
-      null
+      updatedNode
     );
-    control = afterDel;
-    await Promise.all([
-      engine.kvDelete("mem:graph:nodes", sourceNode.id),
-      engine.kvDelete("mem:graph:node-degree", sourceNode.id),
-      engine.kvDelete(
-        "mem:graph:name-index",
-        `${sourceNode.type}|${sourceNode.name}`
-      ),
-      engine.kvDelete("mem:graph:membership", sourceNode.id).catch(() => {})
-    ]);
-
-    // Update existingTarget
-    if (existingTarget.name !== newName) {
-      await engine.kvDelete(
-        "mem:graph:name-index",
-        `${existingTarget.type}|${existingTarget.name}`
-      );
-    }
-    const mergedObs = Array.from(
-      new Set([
-        ...(existingTarget.sourceObservationIds || []),
-        ...(sourceNode.sourceObservationIds || [])
-      ])
-    ).slice(0, 128);
-    const updatedTarget = {
-      ...existingTarget,
-      name: newName,
-      sourceObservationIds: mergedObs,
-      properties: {
-        ...(existingTarget.properties || {}),
-        occurrences:
-          (Number(existingTarget.properties?.occurrences) || 1) +
-          (Number(sourceNode.properties?.occurrences) || 1)
-      },
-      updatedAt: new Date().toISOString()
-    };
-    await Promise.all([
-      engine.kvSet("mem:graph:nodes", existingTarget.id, updatedTarget),
-      engine.kvSet(
-        "mem:graph:name-index",
-        `${updatedTarget.type}|${updatedTarget.name}`,
-        existingTarget.id
-      )
-    ]);
-    const { next: afterTarget } = await engine.applyRetrievalRecord(
-      control,
-      "node",
-      existingTarget.id,
-      updatedTarget
-    );
-    control = afterTarget;
+    control = next;
 
     await engine.worker.trigger({
       namespace: III_NAMESPACE,
@@ -1679,11 +2042,13 @@ async function runRename(args) {
     console.log(
       JSON.stringify(
         {
-          status: "merged_into_existing",
-          fromNode: { id: sourceNode.id, oldName: sourceNode.name, oldType: sourceNode.type },
-          intoNode: { id: existingTarget.id, newName, type: existingTarget.type },
-          repointedEdges: repointed,
-          deletedRedundantEdges: deletedRedundant,
+          status: "renamed",
+          nodeId: sourceNode.id,
+          oldName,
+          newName,
+          oldType,
+          newType,
+          retrievalIndexWrites: writesCount,
           totalStoreNodes: control.nodes,
           totalStoreEdges: control.edges
         },
@@ -1691,57 +2056,11 @@ async function runRename(args) {
         2
       )
     );
-    process.exit(0);
+  } finally {
+    if (engine?.worker?.shutdown) {
+      await engine.worker.shutdown().catch(() => {});
+    }
   }
-
-  // Standard 5-Layer Atomic In-Place Rename
-  const oldName = sourceNode.name;
-  const oldType = sourceNode.type;
-  await engine.kvDelete("mem:graph:name-index", `${oldType}|${oldName}`);
-
-  const updatedNode = {
-    ...sourceNode,
-    name: newName,
-    type: newType,
-    updatedAt: new Date().toISOString()
-  };
-
-  await Promise.all([
-    engine.kvSet("mem:graph:nodes", sourceNode.id, updatedNode),
-    engine.kvSet("mem:graph:name-index", `${newType}|${newName}`, sourceNode.id)
-  ]);
-
-  const { next, writesCount } = await engine.applyRetrievalRecord(
-    control,
-    "node",
-    sourceNode.id,
-    updatedNode
-  );
-  control = next;
-
-  await engine.worker.trigger({
-    namespace: III_NAMESPACE,
-    function_id: "mem::graph-snapshot-rebuild",
-    payload: { force: true }
-  });
-
-  console.log(
-    JSON.stringify(
-      {
-        status: "renamed",
-        nodeId: sourceNode.id,
-        oldName,
-        newName,
-        oldType,
-        newType,
-        retrievalIndexWrites: writesCount,
-        totalStoreNodes: control.nodes,
-        totalStoreEdges: control.edges
-      },
-      null,
-      2
-    )
-  );
   process.exit(0);
 }
 
@@ -1828,7 +2147,7 @@ async function deleteNodesAcross5Layers(engine, targetIds, reason = "manual_dele
         engine.kvDelete("mem:graph:nodes", node.id),
         engine.kvDelete("mem:graph:node-degree", node.id),
         engine.kvDelete("mem:graph:name-index", `${node.type}|${node.name}`),
-        engine.kvDelete("mem:graph:membership", node.id).catch(() => {})
+        deleteNodeMembershipKeys(engine, node)
       ])
     );
   }
@@ -1837,6 +2156,7 @@ async function deleteNodesAcross5Layers(engine, targetIds, reason = "manual_dele
     await Promise.all([
       engine.kvDelete("mem:graph:nodes", nodeId),
       engine.kvDelete("mem:graph:node-degree", nodeId),
+      engine.kvDelete("mem:graph:membership", membershipKey("adjacency", nodeId)).catch(() => {}),
       engine.kvDelete("mem:graph:membership", nodeId).catch(() => {})
     ]);
   }
@@ -1984,190 +2304,983 @@ async function executePrune(engine, options = {}) {
 }
 
 /**
- * Lossless Restore from Cold Graveyard (--restore)
+ * Lossless Restore from Cold Graveyard (--restore), supporting both node and kind:"edge"
+ * entries as well as gzipped monthly archives (--from-archive).
  */
-async function runRestore(args) {
-  const query = args[0] || "--list";
-  const items = readGraveyard();
+function formatGraveyardSummaryItem(item, idx, source = "hot") {
+  const kind = item.kind || (item.node ? "node" : item.edge ? "edge" : "unknown");
+  if (kind === "edge" || (!item.node && item.edge)) {
+    const e = item.edge || {};
+    const srcLabel = item.sourceNode?.name || e.sourceNodeId || "?";
+    const dstLabel = item.targetNode?.name || e.targetNodeId || "?";
+    return {
+      idx,
+      source,
+      kind: "edge",
+      archivedAt: item.archivedAt,
+      reason: item.reason,
+      id: e.id,
+      type: e.type,
+      name: `${srcLabel} -> ${dstLabel}`,
+      weight: e.weight
+    };
+  }
+  return {
+    idx,
+    source,
+    kind: "node",
+    archivedAt: item.archivedAt,
+    reason: item.reason,
+    id: item.node?.id,
+    type: item.node?.type,
+    name: item.node?.name,
+    incidentEdgesCount: (item.incidentEdges || []).length
+  };
+}
+
+async function restoreGraveyardEntries(deps = {}, query = "--list", options = {}) {
+  const graveyardPath = options.graveyardPath || deps?.graveyardPath || GRAVEYARD_PATH;
+  const archiveDir = path.dirname(graveyardPath);
+  const fromArchive = Boolean(options.fromArchive);
+  const hotItems = readGraveyard(graveyardPath);
+  const archivePaths = listGraveyardArchivePaths(archiveDir);
+  const archiveFiles = archivePaths.map((p) => path.basename(p));
+  const archiveItems = fromArchive ? readArchivedGraveyardEntries(archiveDir) : [];
 
   if (query === "--list") {
-    console.log(
-      JSON.stringify(
-        {
-          graveyardFile: GRAVEYARD_PATH,
-          totalArchivedNodes: items.length,
-          recentEntries: items.slice(-25).map((item, idx) => ({
-            idx,
-            archivedAt: item.archivedAt,
-            reason: item.reason,
-            id: item.node?.id,
-            type: item.node?.type,
-            name: item.node?.name,
-            incidentEdgesCount: (item.incidentEdges || []).length
-          }))
-        },
-        null,
-        2
-      )
-    );
-    process.exit(0);
+    const combined = fromArchive
+      ? [
+          ...archiveItems.map((item, idx) => formatGraveyardSummaryItem(item, idx, "archive")),
+          ...hotItems.map((item, idx) => formatGraveyardSummaryItem(item, idx, "hot"))
+        ]
+      : hotItems.map((item, idx) => formatGraveyardSummaryItem(item, idx, "hot"));
+    return {
+      graveyardFile: graveyardPath,
+      fromArchive,
+      totalHotEntries: hotItems.length,
+      totalArchivedNodes: combined.length,
+      ...(fromArchive ? { totalArchiveEntries: archiveItems.length } : {}),
+      archiveFiles,
+      recentEntries: combined.slice(-25)
+    };
   }
 
-  if (items.length === 0) {
-    console.log(
-      JSON.stringify(
-        { status: "empty_graveyard", message: "No archived nodes in graveyard.jsonl" },
-        null,
-        2
-      )
-    );
-    process.exit(0);
+  const allCandidates = [
+    ...hotItems.map((item, idx) => ({ item, source: "hot", hotIdx: idx })),
+    ...(fromArchive
+      ? archiveItems.map((item, idx) => ({
+          item,
+          source: "archive",
+          archiveFile: item._archiveFile,
+          archiveIdx: idx
+        }))
+      : [])
+  ];
+
+  if (allCandidates.length === 0) {
+    return {
+      status: "empty_graveyard",
+      graveyardFile: graveyardPath,
+      fromArchive,
+      archiveFiles,
+      message: "No archived entries in graveyard"
+    };
   }
 
-  let matchIndices = [];
+  let matchedCandidates = [];
   if (query === "--last") {
-    matchIndices = [items.length - 1];
+    if (hotItems.length > 0) {
+      matchedCandidates = [{ item: hotItems[hotItems.length - 1], source: "hot", hotIdx: hotItems.length - 1 }];
+    } else if (fromArchive && archiveItems.length > 0) {
+      const lastArch = archiveItems[archiveItems.length - 1];
+      matchedCandidates = [
+        {
+          item: lastArch,
+          source: "archive",
+          archiveFile: lastArch._archiveFile,
+          archiveIdx: archiveItems.length - 1
+        }
+      ];
+    }
   } else {
-    const qLower = query.toLowerCase();
-    items.forEach((item, idx) => {
+    const qLower = String(query).toLowerCase();
+    for (const cand of allCandidates) {
+      const item = cand.item;
       if (
         item.node?.id === query ||
         item.node?.name === query ||
-        String(item.node?.name || "").toLowerCase() === qLower
+        String(item.node?.name || "").toLowerCase() === qLower ||
+        item.edge?.id === query
       ) {
-        matchIndices.push(idx);
+        matchedCandidates.push(cand);
       }
-    });
+    }
   }
 
-  if (matchIndices.length === 0) {
-    console.log(
-      JSON.stringify(
-        { status: "not_found_in_graveyard", query, graveyardFile: GRAVEYARD_PATH },
-        null,
-        2
-      )
+  if (matchedCandidates.length === 0) {
+    return {
+      status: "not_found_in_graveyard",
+      query,
+      graveyardFile: graveyardPath,
+      fromArchive,
+      archiveFiles
+    };
+  }
+
+  const ownsEngine = !deps?.engine;
+  const engine = deps?.engine || (await createGraphKvEngine("graph-linker-restore"));
+  try {
+    const [allNodesRaw, allEdgesRaw] = await Promise.all([
+      engine.kvList("mem:graph:nodes"),
+      engine.kvList("mem:graph:edges")
+    ]);
+    const existingNodeIds = new Set(
+      (allNodesRaw || []).filter((n) => n && n.id && !n.stale).map((n) => n.id)
     );
-    process.exit(0);
-  }
+    const existingEdgeIds = new Set(
+      (allEdgesRaw || []).filter((e) => e && e.id && !e.stale).map((e) => e.id)
+    );
 
-  const engine = await createGraphKvEngine("graph-linker-restore");
+    let control = await engine.kvGet("mem:graph:retrieval-control", "current");
+    const restoredNodes = [];
+    const restoredEdges = [];
+    const skippedEntries = [];
+    const restoredHotIndices = new Set();
+    const restoredArchiveEntriesByFile = new Map();
+    const touchedNodeIds = new Set();
+
+    for (const cand of matchedCandidates) {
+      const node = cand.item?.node;
+      if (node && node.id) existingNodeIds.add(node.id);
+    }
+
+    const markRestored = (cand) => {
+      if (cand.source === "hot") {
+        restoredHotIndices.add(cand.hotIdx);
+      } else if (cand.source === "archive" && cand.archiveFile) {
+        if (!restoredArchiveEntriesByFile.has(cand.archiveFile)) {
+          restoredArchiveEntriesByFile.set(cand.archiveFile, new Set());
+        }
+        restoredArchiveEntriesByFile.get(cand.archiveFile).add(JSON.stringify(cand.item));
+      }
+    };
+
+    for (const cand of matchedCandidates) {
+      const entry = cand.item;
+      if (entry?.node && entry.node.id) {
+        const node = entry.node;
+        await Promise.all([
+          engine.kvSet("mem:graph:nodes", node.id, node),
+          engine.kvSet("mem:graph:name-index", `${node.type}|${node.name}`, node.id)
+        ]);
+        const { next } = await engine.applyRetrievalRecord(control, "node", node.id, node);
+        control = next;
+        existingNodeIds.add(node.id);
+        touchedNodeIds.add(node.id);
+        restoredNodes.push({ id: node.id, type: node.type, name: node.name });
+
+        for (const edge of entry.incidentEdges || []) {
+          if (!edge || !edge.id || existingEdgeIds.has(edge.id)) continue;
+          if (
+            !existingNodeIds.has(edge.sourceNodeId) ||
+            !existingNodeIds.has(edge.targetNodeId)
+          ) {
+            continue;
+          }
+          const writes = [engine.kvSet("mem:graph:edges", edge.id, edge)];
+          if (edge.isLatest !== false) {
+            writes.push(
+              engine.kvSet(
+                "mem:graph:edge-key",
+                `${edge.sourceNodeId}|${edge.targetNodeId}|${edge.type}`,
+                edge.id
+              )
+            );
+          }
+          await Promise.all(writes);
+          const { next: nextE } = await engine.applyRetrievalRecord(
+            control,
+            "edge",
+            edge.id,
+            edge
+          );
+          control = nextE;
+          existingEdgeIds.add(edge.id);
+          touchedNodeIds.add(edge.sourceNodeId);
+          touchedNodeIds.add(edge.targetNodeId);
+          restoredEdges.push({
+            id: edge.id,
+            type: edge.type,
+            sourceNodeId: edge.sourceNodeId,
+            targetNodeId: edge.targetNodeId
+          });
+        }
+
+        for (const facet of entry.facets || []) {
+          if (facet?.id) {
+            await engine.kvSet("mem:facets", facet.id, facet).catch(() => {});
+          }
+        }
+        markRestored(cand);
+      } else if (entry?.kind === "edge" || (!entry?.node && entry?.edge)) {
+        const edge = entry.edge;
+        if (!edge || !edge.id || !edge.sourceNodeId || !edge.targetNodeId) {
+          skippedEntries.push({
+            kind: "edge",
+            id: edge?.id || null,
+            reason: "invalid_edge_entry"
+          });
+          continue;
+        }
+        if (existingEdgeIds.has(edge.id)) {
+          skippedEntries.push({
+            kind: "edge",
+            id: edge.id,
+            reason: "edge_already_exists"
+          });
+          continue;
+        }
+        if (
+          !existingNodeIds.has(edge.sourceNodeId) ||
+          !existingNodeIds.has(edge.targetNodeId)
+        ) {
+          skippedEntries.push({
+            kind: "edge",
+            id: edge.id,
+            sourceNodeId: edge.sourceNodeId,
+            targetNodeId: edge.targetNodeId,
+            reason: "missing_endpoint_nodes"
+          });
+          continue;
+        }
+
+        const writes = [engine.kvSet("mem:graph:edges", edge.id, edge)];
+        if (edge.isLatest !== false) {
+          writes.push(
+            engine.kvSet(
+              "mem:graph:edge-key",
+              `${edge.sourceNodeId}|${edge.targetNodeId}|${edge.type}`,
+              edge.id
+            )
+          );
+        }
+        await Promise.all(writes);
+        const { next: nextE } = await engine.applyRetrievalRecord(
+          control,
+          "edge",
+          edge.id,
+          edge
+        );
+        control = nextE;
+        existingEdgeIds.add(edge.id);
+        touchedNodeIds.add(edge.sourceNodeId);
+        touchedNodeIds.add(edge.targetNodeId);
+        restoredEdges.push({
+          id: edge.id,
+          type: edge.type,
+          sourceNodeId: edge.sourceNodeId,
+          targetNodeId: edge.targetNodeId
+        });
+        markRestored(cand);
+      } else {
+        skippedEntries.push({
+          kind: entry?.kind || "unknown",
+          reason: "unrecognized_graveyard_entry"
+        });
+      }
+    }
+
+    const didMutate = restoredNodes.length > 0 || restoredEdges.length > 0;
+    if (didMutate) {
+      const updatedEdges = (await engine.kvList("mem:graph:edges")) || [];
+      const degMap = new Map();
+      for (const e of updatedEdges) {
+        if (!e || e.stale) continue;
+        degMap.set(e.sourceNodeId, (degMap.get(e.sourceNodeId) || 0) + 1);
+        degMap.set(e.targetNodeId, (degMap.get(e.targetNodeId) || 0) + 1);
+      }
+      for (const nid of touchedNodeIds) {
+        await engine.kvSet("mem:graph:node-degree", nid, degMap.get(nid) || 0);
+      }
+    }
+
+    let remainingHotCount = hotItems.length;
+    if (restoredHotIndices.size > 0) {
+      const remainingHot = hotItems.filter((_, idx) => !restoredHotIndices.has(idx));
+      writeGraveyard(remainingHot, graveyardPath);
+      remainingHotCount = remainingHot.length;
+    }
+
+    if (restoredArchiveEntriesByFile.size > 0) {
+      for (const [archPath, rawSet] of restoredArchiveEntriesByFile.entries()) {
+        if (!fs.existsSync(archPath)) continue;
+        const text = gunzipSync(fs.readFileSync(archPath)).toString("utf8");
+        const parsed = parseJsonlText(text);
+        const kept = parsed.filter((item) => !rawSet.has(JSON.stringify(item)));
+        writeArchivedGraveyardFile(archPath, kept);
+      }
+    }
+
+    if (didMutate && !options.skipSnapshot) {
+      if (typeof deps?.rebuildSnapshot === "function") {
+        await deps.rebuildSnapshot(deps.secret).catch(() => {});
+      } else if (typeof engine?.worker?.trigger === "function") {
+        await engine.worker.trigger({
+          namespace: III_NAMESPACE,
+          function_id: "mem::graph-snapshot-rebuild",
+          payload: { force: true }
+        });
+      }
+    }
+
+    return {
+      status: didMutate ? "restored" : "nothing_restored",
+      restoredNodes,
+      restoredEdgesCount: restoredEdges.length,
+      restoredEdges,
+      skippedCount: skippedEntries.length,
+      ...(skippedEntries.length ? { skippedEntries } : {}),
+      remainingInGraveyard: remainingHotCount,
+      totalStoreNodes: control?.nodes ?? null,
+      totalStoreEdges: control?.edges ?? null
+    };
+  } finally {
+    if (ownsEngine && engine?.worker?.shutdown) {
+      await engine.worker.shutdown().catch(() => {});
+    }
+  }
+}
+
+async function runRestore(args) {
+  const fromArchive = args.includes("--from-archive");
+  const positional = args.filter((a) => !a.startsWith("--") || a === "--list" || a === "--last");
+  const query = positional[0] || "--list";
+  const report = await restoreGraveyardEntries(
+    { graveyardPath: GRAVEYARD_PATH },
+    query,
+    { fromArchive }
+  );
+  return report;
+}
+
+/**
+ * Reclaims leaked mem:graph:retrieval-data tombstones, empty posting roots, and orphaned
+ * canonical lookup keys (node-degree, name-index, edge-key) without calling state::list_keys
+ * on mem:graph:retrieval-data (which exceeds the 64 MiB iii transport frame limit).
+ */
+function resolveRetrievalDataBinPath(options = {}) {
+  if (options.retrievalDataFilePath) {
+    return fs.existsSync(options.retrievalDataFilePath)
+      ? options.retrievalDataFilePath
+      : null;
+  }
+  if (!options.scanStateStoreFile) return null;
+
+  const candidates = [
+    process.env.AGENTMEMORY_DATA_DIR
+      ? path.join(
+          process.env.AGENTMEMORY_DATA_DIR,
+          "state_store.db",
+          "mem%3Agraph%3Aretrieval-data.bin"
+        )
+      : null,
+    path.join(
+      os.homedir(),
+      "Library",
+      "Application Support",
+      "agentmemory",
+      "state_store.db",
+      "mem%3Agraph%3Aretrieval-data.bin"
+    ),
+    path.join(
+      os.homedir(),
+      ".agentmemory",
+      "state_store.db",
+      "mem%3Agraph%3Aretrieval-data.bin"
+    )
+  ].filter(Boolean);
+
+  for (const candidate of candidates) {
+    if (fs.existsSync(candidate)) return candidate;
+  }
+  return null;
+}
+
+/**
+ * Reclaims leaked mem:graph:retrieval-data tombstones, empty posting roots, and orphaned
+ * canonical lookup keys (node-degree, name-index, edge-key) without calling state::list_keys
+ * on mem:graph:retrieval-data (which exceeds the 64 MiB iii transport frame limit).
+ *
+ * Optionally accepts scanStateStoreFile: true (or retrievalDataFilePath) to read-only discover
+ * historical tombstone/empty-root candidate keys from mem%3Agraph%3Aretrieval-data.bin,
+ * while ALWAYS re-verifying every candidate live via engine.kvGet before deletion.
+ */
+async function reclaimDeadRetrievalAndOrphanKeys(engine, options = {}) {
+  const dryRun = Boolean(options.dryRun);
+  const graveyardPath = options.graveyardPath || GRAVEYARD_PATH;
+  const includeArchives = options.includeArchives !== false;
+
+  const control = await engine.kvGet("mem:graph:retrieval-control", "current");
+  if (!control || !control.buildId) {
+    return {
+      status: "skipped_no_control",
+      dryRun,
+      storeFileScanned: false,
+      totalKeysDeleted: 0
+    };
+  }
+  const buildId = control.buildId;
+
   const [allNodesRaw, allEdgesRaw] = await Promise.all([
     engine.kvList("mem:graph:nodes"),
     engine.kvList("mem:graph:edges")
   ]);
-  const existingNodeIds = new Set((allNodesRaw || []).filter(Boolean).map((n) => n.id));
-  const existingEdgeIds = new Set((allEdgesRaw || []).filter(Boolean).map((e) => e.id));
+  const allNodes = (allNodesRaw || []).filter((n) => n && n.id && !n.stale);
+  const allEdges = (allEdgesRaw || []).filter((e) => e && e.id && !e.stale);
 
-  let control = await engine.kvGet("mem:graph:retrieval-control", "current");
-  const restoredNodes = [];
-  let restoredEdgesCount = 0;
+  const liveNodeIds = new Set(allNodes.map((n) => n.id));
+  const liveEdgeIds = new Set(allEdges.map((e) => e.id));
+  const expectedNameIndexKeys = new Set(allNodes.map((n) => `${n.type}|${n.name}`));
+  const expectedEdgeKeys = new Set(
+    allEdges
+      .filter((e) => e.isLatest !== false)
+      .map((e) => `${e.sourceNodeId}|${e.targetNodeId}|${e.type}`)
+  );
 
-  const toRestore = matchIndices.map((i) => items[i]);
-  for (const entry of toRestore) {
-    const node = entry.node;
-    if (!node || !node.id) continue;
-    existingNodeIds.add(node.id);
-  }
+  const hotEntries = readGraveyard(graveyardPath);
+  const archiveEntries = includeArchives
+    ? readArchivedGraveyardEntries(path.dirname(graveyardPath))
+    : [];
 
-  for (const entry of toRestore) {
-    const node = entry.node;
-    if (!node || !node.id) continue;
+  const deadNodesById = new Map();
+  const deadEdgesById = new Map();
 
-    await Promise.all([
-      engine.kvSet("mem:graph:nodes", node.id, node),
-      engine.kvSet("mem:graph:name-index", `${node.type}|${node.name}`, node.id)
-    ]);
-    const { next } = await engine.applyRetrievalRecord(control, "node", node.id, node);
-    control = next;
-    restoredNodes.push({ id: node.id, type: node.type, name: node.name });
-
-    for (const edge of entry.incidentEdges || []) {
-      if (!edge || !edge.id || existingEdgeIds.has(edge.id)) continue;
-      if (
-        !existingNodeIds.has(edge.sourceNodeId) ||
-        !existingNodeIds.has(edge.targetNodeId)
-      ) {
-        continue;
-      }
-      await Promise.all([
-        engine.kvSet("mem:graph:edges", edge.id, edge),
-        engine.kvSet(
-          "mem:graph:edge-key",
-          `${edge.sourceNodeId}|${edge.targetNodeId}|${edge.type}`,
-          edge.id
-        )
-      ]);
-      const { next: nextE } = await engine.applyRetrievalRecord(
-        control,
-        "edge",
-        edge.id,
-        edge
-      );
-      control = nextE;
-      existingEdgeIds.add(edge.id);
-      restoredEdgesCount += 1;
+  const registerDeadNode = (n) => {
+    if (n && n.id && !liveNodeIds.has(n.id) && !deadNodesById.has(n.id)) {
+      deadNodesById.set(n.id, n);
     }
+  };
+  const registerDeadEdge = (e) => {
+    if (e && e.id && !liveEdgeIds.has(e.id) && !deadEdgesById.has(e.id)) {
+      deadEdgesById.set(e.id, e);
+    }
+  };
 
-    for (const facet of entry.facets || []) {
-      if (facet?.id) {
-        await engine.kvSet("mem:facets", facet.id, facet).catch(() => {});
+  for (const entry of [...hotEntries, ...archiveEntries]) {
+    if (entry?.node) registerDeadNode(entry.node);
+    if (entry?.edge) registerDeadEdge(entry.edge);
+    for (const ie of entry?.incidentEdges || []) registerDeadEdge(ie);
+  }
+  for (const n of options.extraDeadNodes || []) registerDeadNode(n);
+  for (const e of options.extraDeadEdges || []) registerDeadEdge(e);
+
+  const candidatePostings = new Set();
+  for (const n of deadNodesById.values()) {
+    candidatePostings.add(token("adjacency", n.id));
+    candidatePostings.add(token("history", n.id));
+    const names = [n.name, ...(Array.isArray(n.aliases) ? n.aliases : [])].filter(
+      (v) => typeof v === "string" && v.length > 0
+    );
+    for (const val of names) {
+      candidatePostings.add(token("name", val));
+      for (const ch of Array.from(normalizeGraphIndexText(val))) {
+        candidatePostings.add(token("character", ch));
       }
     }
+    for (const oid of Array.isArray(n.sourceObservationIds) ? n.sourceObservationIds : []) {
+      if (typeof oid === "string" && oid) candidatePostings.add(token("observation", oid));
+    }
+  }
+  for (const e of deadEdgesById.values()) {
+    if (e.sourceNodeId) candidatePostings.add(token("adjacency", e.sourceNodeId));
+    if (e.targetNodeId) candidatePostings.add(token("adjacency", e.targetNodeId));
+    if (e.sourceNodeId && e.targetNodeId && e.type) {
+      candidatePostings.add(token("edgeKey", graphEdgeLookupKey(e)));
+    }
+    for (const oid of Array.isArray(e.sourceObservationIds) ? e.sourceObservationIds : []) {
+      if (typeof oid === "string" && oid) candidatePostings.add(token("edgeObservation", oid));
+    }
+  }
+  for (const inv of INVENTORY_POSTINGS) candidatePostings.delete(inv);
+
+  const inventoryRootKeys = new Set(
+    Array.from(INVENTORY_POSTINGS).map((posting) => rootKey(buildId, posting))
+  );
+  const candidateTombstoneNodeKeys = new Set(
+    Array.from(deadNodesById.keys()).map((nid) => recordKey(buildId, "node", nid))
+  );
+  const candidateTombstoneEdgeKeys = new Set(
+    Array.from(deadEdgesById.keys()).map((eid) => recordKey(buildId, "edge", eid))
+  );
+  const candidateEmptyRootKeys = new Set(
+    Array.from(candidatePostings).map((posting) => rootKey(buildId, posting))
+  );
+
+  let storeFileScanned = false;
+  const binPath = resolveRetrievalDataBinPath(options);
+  if (binPath) {
+    try {
+      const buf = fs.readFileSync(binPath);
+      const lastBrace = buf.lastIndexOf(0x7d);
+      if (lastBrace >= 0) {
+        const parsed = JSON.parse(buf.subarray(0, lastBrace + 1).toString("utf8"));
+        if (parsed && typeof parsed === "object") {
+          storeFileScanned = true;
+          const nodeRecPrefix = `${buildId}:record:node:`;
+          const edgeRecPrefix = `${buildId}:record:edge:`;
+          const rootRecPrefix = `${buildId}:root:`;
+          for (const [k, v] of Object.entries(parsed)) {
+            if (!v || typeof v !== "object") continue;
+            if (v.row === null && Array.isArray(v.postings) && v.postings.length === 0) {
+              if (k.startsWith(nodeRecPrefix)) {
+                candidateTombstoneNodeKeys.add(k);
+              } else if (k.startsWith(edgeRecPrefix) || k.startsWith(`${buildId}:record:`)) {
+                candidateTombstoneEdgeKeys.add(k);
+              }
+            } else if (
+              k.startsWith(rootRecPrefix) &&
+              !inventoryRootKeys.has(k) &&
+              v.count === 0 &&
+              v.head === null
+            ) {
+              candidateEmptyRootKeys.add(k);
+            }
+          }
+        }
+      }
+    } catch {
+      storeFileScanned = false;
+    }
   }
 
-  // Recompute degrees for restored nodes
-  const updatedEdges = (await engine.kvList("mem:graph:edges")) || [];
-  const degMap = new Map();
-  for (const e of updatedEdges) {
-    if (!e) continue;
-    degMap.set(e.sourceNodeId, (degMap.get(e.sourceNodeId) || 0) + 1);
-    degMap.set(e.targetNodeId, (degMap.get(e.targetNodeId) || 0) + 1);
-  }
-  for (const rn of restoredNodes) {
-    await engine.kvSet("mem:graph:node-degree", rn.id, degMap.get(rn.id) || 0);
+  for (const invRoot of inventoryRootKeys) {
+    candidateEmptyRootKeys.delete(invRoot);
   }
 
-  // Remove restored entries from graveyard.jsonl
-  const removeIdxSet = new Set(matchIndices);
-  const remainingGraveyard = items.filter((_, idx) => !removeIdxSet.has(idx));
-  writeGraveyard(remainingGraveyard);
+  const probeInChunks = async (items, fn, chunkSize = 64) => {
+    for (let i = 0; i < items.length; i += chunkSize) {
+      await Promise.all(items.slice(i, i + chunkSize).map(fn));
+    }
+  };
 
-  await engine.worker.trigger({
-    namespace: III_NAMESPACE,
-    function_id: "mem::graph-snapshot-rebuild",
-    payload: { force: true }
+  const keysToDeleteRetrieval = [];
+  let tombstoneNodesFound = 0;
+  let tombstoneEdgesFound = 0;
+  let emptyRootsFound = 0;
+
+  await probeInChunks(Array.from(candidateTombstoneNodeKeys), async (rKey) => {
+    const val = await engine.kvGet("mem:graph:retrieval-data", rKey).catch(() => null);
+    if (val && val.row === null && Array.isArray(val.postings) && val.postings.length === 0) {
+      tombstoneNodesFound += 1;
+      keysToDeleteRetrieval.push(rKey);
+    }
   });
 
-  console.log(
-    JSON.stringify(
-      {
-        status: "restored",
-        restoredNodes,
-        restoredEdgesCount,
-        remainingInGraveyard: remainingGraveyard.length,
-        totalStoreNodes: control.nodes,
-        totalStoreEdges: control.edges
-      },
-      null,
-      2
-    )
-  );
-  process.exit(0);
+  await probeInChunks(Array.from(candidateTombstoneEdgeKeys), async (rKey) => {
+    const val = await engine.kvGet("mem:graph:retrieval-data", rKey).catch(() => null);
+    if (val && val.row === null && Array.isArray(val.postings) && val.postings.length === 0) {
+      tombstoneEdgesFound += 1;
+      keysToDeleteRetrieval.push(rKey);
+    }
+  });
+
+  await probeInChunks(Array.from(candidateEmptyRootKeys), async (rId) => {
+    if (inventoryRootKeys.has(rId)) return;
+    const val = await engine.kvGet("mem:graph:retrieval-data", rId).catch(() => null);
+    if (val && val.count === 0 && val.head === null) {
+      emptyRootsFound += 1;
+      keysToDeleteRetrieval.push(rId);
+    }
+  });
+
+  const listScopeKeys = async (scope) => {
+    if (typeof engine.kvListKeys === "function") {
+      return (await engine.kvListKeys(scope).catch(() => [])) || [];
+    }
+    return [];
+  };
+
+  const [degKeys, nameKeys, edgeKeyKeys] = await Promise.all([
+    listScopeKeys("mem:graph:node-degree"),
+    listScopeKeys("mem:graph:name-index"),
+    listScopeKeys("mem:graph:edge-key")
+  ]);
+
+  const orphanNodeDegrees = degKeys.filter((k) => !liveNodeIds.has(k));
+  const orphanNameIndex = nameKeys.filter((k) => !expectedNameIndexKeys.has(k));
+  const orphanEdgeKeys = edgeKeyKeys.filter((k) => !expectedEdgeKeys.has(k));
+
+  let totalKeysDeleted = 0;
+  if (!dryRun) {
+    await probeInChunks(
+      keysToDeleteRetrieval,
+      (k) => engine.kvDelete("mem:graph:retrieval-data", k).catch(() => {}),
+      24
+    );
+    await probeInChunks(
+      orphanNodeDegrees,
+      (k) => engine.kvDelete("mem:graph:node-degree", k).catch(() => {}),
+      24
+    );
+    await probeInChunks(
+      orphanNameIndex,
+      (k) => engine.kvDelete("mem:graph:name-index", k).catch(() => {}),
+      24
+    );
+    await probeInChunks(
+      orphanEdgeKeys,
+      (k) => engine.kvDelete("mem:graph:edge-key", k).catch(() => {}),
+      24
+    );
+    totalKeysDeleted =
+      keysToDeleteRetrieval.length +
+      orphanNodeDegrees.length +
+      orphanNameIndex.length +
+      orphanEdgeKeys.length;
+  }
+
+  return {
+    status: dryRun ? "dry_run" : "reclaimed",
+    dryRun,
+    storeFileScanned,
+    buildId,
+    deadNodesScanned: deadNodesById.size,
+    deadEdgesScanned: deadEdgesById.size,
+    tombstoneNodesFound,
+    tombstoneEdgesFound,
+    emptyRootsFound,
+    orphanNodeDegreesFound: orphanNodeDegrees.length,
+    orphanNameIndexFound: orphanNameIndex.length,
+    orphanEdgeKeysFound: orphanEdgeKeys.length,
+    totalKeysDeleted
+  };
+}
+
+const DIST_PATCH_KEYS = [
+  "maxReads4096",
+  "parseAttrsXmlDecode",
+  "parseTemporalXmlDecode",
+  "heuristicNoiseFilter",
+  "heuristicNoOrphans",
+  "heuristicEdgeCap4",
+  "graphExtractLockGuard",
+  "llmNoOrphans",
+  "graphExtractAuditCap",
+  "sessionStoppedWatermark"
+];
+
+/**
+ * Pure helper applying v4.3 compatibility & anti-bloat patches to @agentmemory/agentmemory dist/*.mjs content.
+ */
+function applyDistContentPatches(rawContent) {
+  let content = String(rawContent || "");
+  let changed = false;
+  const filePatches = {};
+  for (const key of DIST_PATCH_KEYS) filePatches[key] = "pattern_not_found";
+
+  // 1. maxReads: 4096 + maxBytes: 8 MiB
+  if (content.includes("maxReads: 2048")) {
+    const next = content.replace(
+      /createGraphIndexReader\(state,\s*\{\s*maxReads:\s*2048,\s*maxBytes:\s*4\s*\*\s*1024\s*\*\s*1024\s*\}\)/g,
+      "createGraphIndexReader(state, {\n\t\t\tmaxReads: 4096,\n\t\t\tmaxBytes: 8 * 1024 * 1024\n\t\t})"
+    );
+    if (next !== content) {
+      content = next;
+      filePatches.maxReads4096 = "re_patched_after_upgrade";
+      changed = true;
+    }
+  } else if (content.includes("maxReads: 4096")) {
+    filePatches.maxReads4096 = "already_patched";
+  }
+
+  // 2. parseAttrs recursive XML entity decoding
+  const rawParseAttrs =
+    'function parseAttrs(raw) {\n\tconst attrs = {};\n\tconst attrRegex = /([A-Za-z_][\\w:-]*)="([^"]*)"/g;\n\tlet m;\n\twhile ((m = attrRegex.exec(raw)) !== null) attrs[m[1]] = m[2];\n\treturn attrs;\n}';
+  const patchedParseAttrs =
+    'function parseAttrs(raw) {\n\tconst attrs = {};\n\tconst attrRegex = /([A-Za-z_][\\w:-]*)="([^"]*)"/g;\n\tlet m;\n\twhile ((m = attrRegex.exec(raw)) !== null) {\n\t\tlet v = m[2];\n\t\tfor (let i = 0; i < 8; i++) {\n\t\t\tconst next = v.replace(/&quot;/gi, \'"\').replace(/&apos;/gi, "\'").replace(/&gt;/gi, ">").replace(/&lt;/gi, "<").replace(/&amp;/gi, "&");\n\t\t\tif (next === v) break;\n\t\t\tv = next;\n\t\t}\n\t\tattrs[m[1]] = v;\n\t}\n\treturn attrs;\n}';
+
+  if (content.includes(rawParseAttrs)) {
+    content = content.split(rawParseAttrs).join(patchedParseAttrs);
+    filePatches.parseAttrsXmlDecode = "patched_xml_entity_decode";
+    changed = true;
+  } else if (
+    content.includes("function parseAttrs(raw)") &&
+    content.includes("for (let i = 0; i < 8; i++)")
+  ) {
+    filePatches.parseAttrsXmlDecode = "already_patched";
+  }
+
+  // 3. parseTemporalGraphXml XML entity decoding (0.9.33 does not pass attributes through parseAttrs)
+  const rawTemporalHead = [
+    "function parseTemporalGraphXml(xml, observationIds) {",
+    "\tconst nodes = [];",
+    "\tconst edges = [];",
+    "\tconst now = (/* @__PURE__ */ new Date()).toISOString();",
+    '\tconst entityRegex = /<entity\\s+type="([^"]+)"\\s+name="([^"]+)"[^>]*>([\\s\\S]*?)<\\/entity>/g;',
+    "\tlet match;",
+    "\twhile ((match = entityRegex.exec(xml)) !== null) {",
+    "\t\tconst type = match[1];",
+    "\t\tconst name = match[2];",
+    "\t\tconst propsBlock = match[3];",
+    "\t\tconst properties = {};",
+    "\t\tconst aliases = [];",
+    '\t\tconst propRegex = /<property\\s+key="([^"]+)">([^<]*)<\\/property>/g;',
+    "\t\tlet propMatch;",
+    "\t\twhile ((propMatch = propRegex.exec(propsBlock)) !== null) properties[propMatch[1]] = propMatch[2];",
+    '\t\tconst aliasRegex = /<alias>([^<]+)<\\/alias>/g;',
+    "\t\twhile ((propMatch = aliasRegex.exec(propsBlock)) !== null) aliases.push(propMatch[1]);"
+  ].join("\n");
+  const patchedTemporalHead = [
+    "function parseTemporalGraphXml(xml, observationIds) {",
+    "\tconst decodeTemporalXml = (raw) => {",
+    '\t\tlet v = String(raw ?? "");',
+    "\t\tfor (let i = 0; i < 8; i++) {",
+    '\t\t\tconst next = v.replace(/&quot;/gi, \'"\').replace(/&apos;/gi, "\'").replace(/&gt;/gi, ">").replace(/&lt;/gi, "<").replace(/&amp;/gi, "&");',
+    "\t\t\tif (next === v) break;",
+    "\t\t\tv = next;",
+    "\t\t}",
+    "\t\treturn v;",
+    "\t};",
+    "\tconst nodes = [];",
+    "\tconst edges = [];",
+    "\tconst now = (/* @__PURE__ */ new Date()).toISOString();",
+    '\tconst entityRegex = /<entity\\s+type="([^"]+)"\\s+name="([^"]+)"[^>]*>([\\s\\S]*?)<\\/entity>/g;',
+    "\tlet match;",
+    "\twhile ((match = entityRegex.exec(xml)) !== null) {",
+    "\t\tconst type = decodeTemporalXml(match[1]);",
+    "\t\tconst name = decodeTemporalXml(match[2]);",
+    "\t\tconst propsBlock = match[3];",
+    "\t\tconst properties = {};",
+    "\t\tconst aliases = [];",
+    '\t\tconst propRegex = /<property\\s+key="([^"]+)">([^<]*)<\\/property>/g;',
+    "\t\tlet propMatch;",
+    "\t\twhile ((propMatch = propRegex.exec(propsBlock)) !== null) properties[decodeTemporalXml(propMatch[1])] = decodeTemporalXml(propMatch[2]);",
+    '\t\tconst aliasRegex = /<alias>([^<]+)<\\/alias>/g;',
+    "\t\twhile ((propMatch = aliasRegex.exec(propsBlock)) !== null) aliases.push(decodeTemporalXml(propMatch[1]));"
+  ].join("\n");
+  const rawTemporalRelHead = [
+    '\tconst relRegex = /<relationship\\s+type="([^"]+)"\\s+source="([^"]+)"\\s+target="([^"]+)"\\s+weight="([^"]+)"(?:\\s+valid_from="([^"]*)")?(?:\\s+valid_to="([^"]*)")?[^>]*>([\\s\\S]*?)<\\/relationship>/g;',
+    "\twhile ((match = relRegex.exec(xml)) !== null) {",
+    "\t\tconst type = match[1];",
+    "\t\tconst sourceName = match[2];",
+    "\t\tconst targetName = match[3];"
+  ].join("\n");
+  const patchedTemporalRelHead = [
+    '\tconst relRegex = /<relationship\\s+type="([^"]+)"\\s+source="([^"]+)"\\s+target="([^"]+)"\\s+weight="([^"]+)"(?:\\s+valid_from="([^"]*)")?(?:\\s+valid_to="([^"]*)")?[^>]*>([\\s\\S]*?)<\\/relationship>/g;',
+    "\twhile ((match = relRegex.exec(xml)) !== null) {",
+    "\t\tconst type = decodeTemporalXml(match[1]);",
+    "\t\tconst sourceName = decodeTemporalXml(match[2]);",
+    "\t\tconst targetName = decodeTemporalXml(match[3]);"
+  ].join("\n");
+
+  let temporalPatched = false;
+  if (content.includes(rawTemporalHead)) {
+    content = content.split(rawTemporalHead).join(patchedTemporalHead);
+    temporalPatched = true;
+    changed = true;
+  }
+  if (content.includes("const decodeTemporalXml =") && content.includes(rawTemporalRelHead)) {
+    content = content.split(rawTemporalRelHead).join(patchedTemporalRelHead);
+    temporalPatched = true;
+    changed = true;
+  }
+  if (temporalPatched) {
+    filePatches.parseTemporalXmlDecode = "patched_temporal_xml_entity_decode";
+  } else if (
+    content.includes("const decodeTemporalXml =") &&
+    !content.includes(rawTemporalRelHead)
+  ) {
+    filePatches.parseTemporalXmlDecode = "already_patched";
+  }
+
+  // 4. Guard extractGraphHeuristics against scratch paths, unmapped CJK, Unicode hyphens
+  const rawHeuristicNodeFor =
+    'const nodeFor = (type, name, obsId) => {\n\t\tconst trimmed = name.trim();\n\t\tif (!trimmed) return null;';
+  const patchedHeuristicNodeFor = [
+    "const nodeFor = (type, name, obsId) => {",
+    '\t\tconst trimmed = String(name || "").normalize("NFKC").replace(/[\\u2010\\u2011\\u2012\\u2212\\u00ad]/g, "-").replace(/[\\u200b-\\u200d\\ufeff]/g, "").replace(/\\s+/g, " ").trim();',
+    "\t\tif (!trimmed) return null;",
+    '\t\tif (trimmed.includes("/.system_generated/") || trimmed.includes("/.user_uploaded/") || /^media_\\d+_[0-9a-f]+\\.[a-z0-9]+$/i.test(trimmed) || /^task-\\d+\\.log$/i.test(trimmed) || /^steps\\/\\d+\\/output\\.txt$/i.test(trimmed) || /^obs_[a-z0-9_]+$/i.test(trimmed) || /^cap_[a-z0-9_]+$/i.test(trimmed) || trimmed.startsWith("/tmp/") || trimmed.startsWith("/private/tmp/") || trimmed.includes("/var/folders/") || trimmed === "workspace") return null;',
+    "\t\tif (/[\\u4e00-\\u9fff\\u3400-\\u4dbf\\u3040-\\u30ff\\uac00-\\ud7af]/.test(trimmed)) return null;"
+  ].join("\n");
+  if (content.includes(rawHeuristicNodeFor) && !content.includes("/.system_generated/")) {
+    content = content.split(rawHeuristicNodeFor).join(patchedHeuristicNodeFor);
+    filePatches.heuristicNoiseFilter = "patched_heuristic_noise_filter";
+    changed = true;
+  } else if (
+    content.includes("/.system_generated/") &&
+    content.includes("const nodeFor = (type, name, obsId) =>")
+  ) {
+    filePatches.heuristicNoiseFilter = "already_patched";
+  }
+
+  // 5. Filter degree-0 heuristic orphans
+  const rawHeuristicReturn =
+    '\t\tfor (let i = 0; i + 1 < fileNodes.length; i++) link(fileNodes[i], fileNodes[i + 1]);\n\t}\n\treturn {\n\t\tnodes,\n\t\tedges\n\t};';
+  const patchedHeuristicReturn = [
+    "\t\tfor (let i = 0; i + 1 < fileNodes.length; i++) link(fileNodes[i], fileNodes[i + 1]);",
+    "\t}",
+    "\tconst linkedHeuristicIds = new Set();",
+    "\tfor (const edge of edges) {",
+    "\t\tlinkedHeuristicIds.add(edge.sourceNodeId);",
+    "\t\tlinkedHeuristicIds.add(edge.targetNodeId);",
+    "\t}",
+    "\treturn {",
+    "\t\tnodes: nodes.filter((n) => linkedHeuristicIds.has(n.id)),",
+    "\t\tedges",
+    "\t};"
+  ].join("\n");
+  if (content.includes(rawHeuristicReturn)) {
+    content = content.split(rawHeuristicReturn).join(patchedHeuristicReturn);
+    filePatches.heuristicNoOrphans = "patched_heuristic_no_orphans";
+    changed = true;
+  } else if (content.includes("const linkedHeuristicIds = new Set();")) {
+    filePatches.heuristicNoOrphans = "already_patched";
+  }
+
+  // 6. Cap MAX_HEURISTIC_EDGES_PER_OBS = 4 (down from 12) to prevent degree bloat
+  const rawHeuristicEdgeCap = "const MAX_HEURISTIC_EDGES_PER_OBS = 12;";
+  const patchedHeuristicEdgeCap = "const MAX_HEURISTIC_EDGES_PER_OBS = 4;";
+  if (content.includes(rawHeuristicEdgeCap)) {
+    content = content.split(rawHeuristicEdgeCap).join(patchedHeuristicEdgeCap);
+    filePatches.heuristicEdgeCap4 = "patched_heuristic_edge_cap_4";
+    changed = true;
+  } else if (content.includes(patchedHeuristicEdgeCap)) {
+    filePatches.heuristicEdgeCap4 = "already_patched";
+  }
+
+  // 7. Dual-path maintenance.lock guard in mem::graph-extract (checks both AGENTMEMORY_DATA_DIR & ~/.agentmemory)
+  const rawGraphExtractPrefix =
+    '\tsdk.registerFunction("mem::graph-extract", async (data) => {\n\t\tconst kv = await pinGraphState(state);\n\t\tif (!data.observations || data.observations.length === 0) return {\n\t\t\tsuccess: false,\n\t\t\terror: "No observations provided"\n\t\t};';
+  const v41GraphExtractLockGuard = [
+    '\t\tconst isDirectXml = data.observations.some((o) => o && o.title === "DIRECT_GRAPH_XML");',
+    '\t\tconst lockFile = join(process.env["AGENTMEMORY_DATA_DIR"] || join(homedir(), ".agentmemory"), "maintenance.lock");',
+    '\t\tif (!isDirectXml && existsSync(lockFile)) return { success: true, nodesAdded: 0, edgesAdded: 0, skipped: "maintenance_locked" };'
+  ].join("\n");
+  const v43GraphExtractLockGuard = [
+    '\t\tconst isDirectXml = data.observations.some((o) => o && o.title === "DIRECT_GRAPH_XML");',
+    '\t\tconst lockFile = join(process.env["AGENTMEMORY_DATA_DIR"] || join(homedir(), ".agentmemory"), "maintenance.lock");',
+    '\t\tconst homeLockFile = join(homedir(), ".agentmemory", "maintenance.lock");',
+    '\t\tif (!isDirectXml && (existsSync(lockFile) || existsSync(homeLockFile))) return { success: true, nodesAdded: 0, edgesAdded: 0, skipped: "maintenance_locked" };'
+  ].join("\n");
+
+  if (content.includes(v41GraphExtractLockGuard)) {
+    content = content.split(v41GraphExtractLockGuard).join(v43GraphExtractLockGuard);
+    filePatches.graphExtractLockGuard = "upgraded_graph_extract_lock_dual_path";
+    changed = true;
+  } else if (content.includes(rawGraphExtractPrefix) && !content.includes("isDirectXml")) {
+    content = content
+      .split(rawGraphExtractPrefix)
+      .join(`${rawGraphExtractPrefix}\n${v43GraphExtractLockGuard}`);
+    filePatches.graphExtractLockGuard = "patched_graph_extract_lock";
+    changed = true;
+  } else if (
+    content.includes('const homeLockFile = join(homedir(), ".agentmemory", "maintenance.lock");') &&
+    content.includes("!isDirectXml && (existsSync(lockFile) || existsSync(homeLockFile))")
+  ) {
+    filePatches.graphExtractLockGuard = "already_patched";
+  }
+
+  // 8. Drop auto-extracted isolated degree-0 nodes from parseGraphXml unless DIRECT_GRAPH_XML
+  const rawParseXmlConcat =
+    '\t\t\t\tconst parsed = parseGraphXml(await provider.compress(GRAPH_EXTRACTION_SYSTEM, prompt), obsIds);\n\t\t\t\tnodes = nodes.concat(parsed.nodes);\n\t\t\t\tedges = edges.concat(parsed.edges);';
+  const patchedParseXmlConcat = [
+    "\t\t\t\tconst parsed = parseGraphXml(await provider.compress(GRAPH_EXTRACTION_SYSTEM, prompt), obsIds);",
+    "\t\t\t\tif (isDirectXml || data.allowIsolated === true) {",
+    "\t\t\t\t\tnodes = nodes.concat(parsed.nodes);",
+    "\t\t\t\t\tedges = edges.concat(parsed.edges);",
+    "\t\t\t\t} else {",
+    "\t\t\t\t\tconst linkedParsedIds = new Set();",
+    "\t\t\t\t\tfor (const edge of parsed.edges) { linkedParsedIds.add(edge.sourceNodeId); linkedParsedIds.add(edge.targetNodeId); }",
+    "\t\t\t\t\tnodes = nodes.concat(parsed.nodes.filter((n) => linkedParsedIds.has(n.id)));",
+    "\t\t\t\t\tedges = edges.concat(parsed.edges);",
+    "\t\t\t\t}"
+  ].join("\n");
+  if (content.includes(rawParseXmlConcat) && !content.includes("linkedParsedIds")) {
+    content = content.split(rawParseXmlConcat).join(patchedParseXmlConcat);
+    filePatches.llmNoOrphans = "patched_llm_no_orphans";
+    changed = true;
+  } else if (content.includes("const linkedParsedIds = new Set();")) {
+    filePatches.llmNoOrphans = "already_patched";
+  }
+
+  // 9. Cap mem::graph-extract recordAudit targetIds to last 32 IDs (prevents mem:audit:* KV bloat)
+  const rawGraphExtractAudit =
+    '\t\t\tawait recordAudit(kv, "observe", "mem::graph-extract", obsIds, {\n\t\t\t\tnodesExtracted: nodes.length,\n\t\t\t\tedgesExtracted: edges.length\n\t\t\t});';
+  const patchedGraphExtractAudit =
+    '\t\t\tawait recordAudit(kv, "observe", "mem::graph-extract", obsIds.slice(-32), {\n\t\t\t\tnodesExtracted: nodes.length,\n\t\t\t\tedgesExtracted: edges.length,\n\t\t\t\ttotalObsCount: obsIds.length\n\t\t\t});';
+  if (content.includes(rawGraphExtractAudit)) {
+    content = content.split(rawGraphExtractAudit).join(patchedGraphExtractAudit);
+    filePatches.graphExtractAuditCap = "patched_graph_extract_audit_cap_32";
+    changed = true;
+  } else if (
+    content.includes("obsIds.slice(-32)") &&
+    content.includes("totalObsCount: obsIds.length")
+  ) {
+    filePatches.graphExtractAuditCap = "already_patched";
+  }
+
+  // 10. Dual-path maintenance.lock + session-stopped incremental watermark (graph_wm:<sessionId>)
+  const rawSessionStopped =
+    '\t\ttry {\n\t\t\tconst compressed = (await kv.list(KV.observations(data.sessionId))).filter((o) => o.title);\n\t\t\tif (compressed.length > 0) fireVoid("mem::graph-extract", { observations: compressed });\n\t\t} catch (err) {';
+  const v41SessionStoppedHeader = [
+    "\t\ttry {",
+    '\t\t\tconst lockFile = join(process.env["AGENTMEMORY_DATA_DIR"] || join(homedir(), ".agentmemory"), "maintenance.lock");',
+    "\t\t\tif (!existsSync(lockFile)) {",
+    '\t\t\t\tconst gmKey = "graph_wm:" + data.sessionId;'
+  ].join("\n");
+  const v43SessionStoppedHeader = [
+    "\t\ttry {",
+    '\t\t\tconst lockFile = join(process.env["AGENTMEMORY_DATA_DIR"] || join(homedir(), ".agentmemory"), "maintenance.lock");',
+    '\t\t\tconst homeLockFile = join(homedir(), ".agentmemory", "maintenance.lock");',
+    "\t\t\tif (!existsSync(lockFile) && !existsSync(homeLockFile)) {",
+    '\t\t\t\tconst gmKey = "graph_wm:" + data.sessionId;'
+  ].join("\n");
+  const v43SessionStoppedFull = [
+    "\t\ttry {",
+    '\t\t\tconst lockFile = join(process.env["AGENTMEMORY_DATA_DIR"] || join(homedir(), ".agentmemory"), "maintenance.lock");',
+    '\t\t\tconst homeLockFile = join(homedir(), ".agentmemory", "maintenance.lock");',
+    "\t\t\tif (!existsSync(lockFile) && !existsSync(homeLockFile)) {",
+    '\t\t\t\tconst gmKey = "graph_wm:" + data.sessionId;',
+    "\t\t\t\tconst wm = await kv.get(KV.config, gmKey).catch(() => null);",
+    '\t\t\t\tconst defaultFloor = new Date(Date.now() - 10 * 60 * 1000).toISOString();',
+    '\t\t\t\tconst lastIso = typeof wm?.at === "string" ? wm.at : defaultFloor;',
+    '\t\t\t\tconst allObs = await kv.list(KV.observations(data.sessionId));',
+    '\t\t\t\tconst compressed = allObs.filter((o) => o && o.title && o.title !== "DIRECT_GRAPH_XML" && (o.compressedAt || o.createdAt || "") > lastIso);',
+    "\t\t\t\tif (compressed.length > 0) {",
+    '\t\t\t\t\tconst newestIso = compressed.reduce((acc, o) => { const ts = o.compressedAt || o.createdAt || ""; return ts > acc ? ts : acc; }, lastIso);',
+    '\t\t\t\t\tawait kv.set(KV.config, gmKey, { at: newestIso || new Date().toISOString() }).catch(() => {});',
+    '\t\t\t\t\tfireVoid("mem::graph-extract", { observations: compressed });',
+    "\t\t\t\t}",
+    "\t\t\t}",
+    "\t\t} catch (err) {"
+  ].join("\n");
+
+  if (content.includes(v41SessionStoppedHeader)) {
+    content = content.split(v41SessionStoppedHeader).join(v43SessionStoppedHeader);
+    filePatches.sessionStoppedWatermark = "upgraded_session_stopped_watermark_dual_path";
+    changed = true;
+  } else if (content.includes(rawSessionStopped)) {
+    content = content.split(rawSessionStopped).join(v43SessionStoppedFull);
+    filePatches.sessionStoppedWatermark = "patched_session_stopped_watermark";
+    changed = true;
+  } else if (content.includes("if (!existsSync(lockFile) && !existsSync(homeLockFile)) {")) {
+    filePatches.sessionStoppedWatermark = "already_patched";
+  }
+
+  return { content, changed, filePatches };
 }
 
 /**
- * Self-Patches AgentMemory dist files (maxReads: 4096 + parseAttrs XML Entity Decoding)
- * and tunes ~/.agentmemory/.env for RAM reduction.
+ * Self-Patches AgentMemory dist files and tunes ~/.agentmemory/.env for RAM reduction.
  */
 function applySystemAndRamPatches(options = { tuneRamEnv: false }) {
   const patches = {
     envLlmProvider: "already_set",
     deprecatedKeysRemoved: "none",
-    ramEnvTuning: "unchanged",
-    maxReads4096: "already_patched",
-    parseAttrsXmlDecode: "already_patched"
+    ramEnvTuning: "unchanged"
   };
+  for (const key of DIST_PATCH_KEYS) patches[key] = "pattern_not_found";
 
   // 1. Patch ~/.agentmemory/.env
   const envPath = path.join(AGENTMEMORY_DIR, ".env");
@@ -2194,14 +3307,12 @@ function applySystemAndRamPatches(options = { tuneRamEnv: false }) {
 
     if (options.tuneRamEnv) {
       const tunedItems = [];
-      // Support MAX_OBS_PER_SESSION=0 (0 = no cap) to prevent dead letter rejections in long sessions
       if (!/^MAX_OBS_PER_SESSION=\d+/m.test(envContent)) {
         envContent = envContent.trimEnd() + "\nMAX_OBS_PER_SESSION=0\n";
         tunedItems.push("MAX_OBS_PER_SESSION=0");
         modified = true;
       }
 
-      // Set AGENTMEMORY_CAPTURE_OUTPUT_MAX=3500 to cap per-observation raw tool output size
       if (/^AGENTMEMORY_CAPTURE_OUTPUT_MAX=\d+/m.test(envContent)) {
         const m = envContent.match(/^AGENTMEMORY_CAPTURE_OUTPUT_MAX=(\d+)/m);
         if (m && Number(m[1]) > 4000) {
@@ -2219,11 +3330,8 @@ function applySystemAndRamPatches(options = { tuneRamEnv: false }) {
         modified = true;
       }
 
-      if (tunedItems.length > 0) {
-        patches.ramEnvTuning = `tuned:${tunedItems.join(",")}`;
-      } else {
-        patches.ramEnvTuning = "already_optimal";
-      }
+      patches.ramEnvTuning =
+        tunedItems.length > 0 ? `tuned:${tunedItems.join(",")}` : "already_optimal";
     }
 
     if (modified) {
@@ -2231,147 +3339,29 @@ function applySystemAndRamPatches(options = { tuneRamEnv: false }) {
     }
   }
 
-  // 2. Patch dist/index.mjs & dist/compression-recovery-*.mjs for maxReads: 4096 and parseAttrs XML decoding
-  const distDir = "/usr/local/lib/node_modules/@agentmemory/agentmemory/dist";
+  // 2. Patch @agentmemory/agentmemory/dist/*.mjs
+  const distDir =
+    options.distDir || "/usr/local/lib/node_modules/@agentmemory/agentmemory/dist";
   if (fs.existsSync(distDir)) {
     for (const file of fs.readdirSync(distDir)) {
       if (!file.endsWith(".mjs")) continue;
       const fullPath = path.join(distDir, file);
-      let content;
+      let rawContent;
       try {
-        content = fs.readFileSync(fullPath, "utf8");
+        rawContent = fs.readFileSync(fullPath, "utf8");
       } catch {
         continue;
       }
-      let fileChanged = false;
-
-      if (content.includes("maxReads: 2048")) {
-        content = content.replace(
-          /createGraphIndexReader\(state,\s*\{\s*maxReads:\s*2048,\s*maxBytes:\s*4\s*\*\s*1024\s*\*\s*1024\s*\}\)/g,
-          "createGraphIndexReader(state, {\n\t\t\tmaxReads: 4096,\n\t\t\tmaxBytes: 8 * 1024 * 1024\n\t\t})"
-        );
-        patches.maxReads4096 = "re_patched_after_upgrade";
-        fileChanged = true;
+      const { content, changed, filePatches } = applyDistContentPatches(rawContent);
+      for (const key of DIST_PATCH_KEYS) {
+        const st = filePatches[key];
+        if (st && st !== "pattern_not_found" && st !== "already_patched") {
+          patches[key] = st;
+        } else if (st === "already_patched" && patches[key] === "pattern_not_found") {
+          patches[key] = "already_patched";
+        }
       }
-
-      const rawParseAttrs =
-        'function parseAttrs(raw) {\n\tconst attrs = {};\n\tconst attrRegex = /([A-Za-z_][\\w:-]*)="([^"]*)"/g;\n\tlet m;\n\twhile ((m = attrRegex.exec(raw)) !== null) attrs[m[1]] = m[2];\n\treturn attrs;\n}';
-      const patchedParseAttrs =
-        'function parseAttrs(raw) {\n\tconst attrs = {};\n\tconst attrRegex = /([A-Za-z_][\\w:-]*)="([^"]*)"/g;\n\tlet m;\n\twhile ((m = attrRegex.exec(raw)) !== null) {\n\t\tlet v = m[2];\n\t\tfor (let i = 0; i < 8; i++) {\n\t\t\tconst next = v.replace(/&quot;/gi, \'"\').replace(/&apos;/gi, "\'").replace(/&gt;/gi, ">").replace(/&lt;/gi, "<").replace(/&amp;/gi, "&");\n\t\t\tif (next === v) break;\n\t\t\tv = next;\n\t\t}\n\t\tattrs[m[1]] = v;\n\t}\n\treturn attrs;\n}';
-
-      if (content.includes(rawParseAttrs)) {
-        content = content.replace(rawParseAttrs, patchedParseAttrs);
-        patches.parseAttrsXmlDecode = "patched_xml_entity_decode";
-        fileChanged = true;
-      }
-
-      // Guard extractGraphHeuristics against scratch paths, unmapped CJK, Unicode hyphens, and degree-0 orphans
-      const rawHeuristicNodeFor =
-        'const nodeFor = (type, name, obsId) => {\n\t\tconst trimmed = name.trim();\n\t\tif (!trimmed) return null;';
-      const patchedHeuristicNodeFor = [
-        "const nodeFor = (type, name, obsId) => {",
-        "\t\tconst trimmed = String(name || \"\").normalize(\"NFKC\").replace(/[\\u2010\\u2011\\u2012\\u2212\\u00ad]/g, \"-\").replace(/[\\u200b-\\u200d\\ufeff]/g, \"\").replace(/\\s+/g, \" \").trim();",
-        "\t\tif (!trimmed) return null;",
-        "\t\tif (trimmed.includes(\"/.system_generated/\") || trimmed.includes(\"/.user_uploaded/\") || /^media_\\d+_[0-9a-f]+\\.[a-z0-9]+$/i.test(trimmed) || /^task-\\d+\\.log$/i.test(trimmed) || /^steps\\/\\d+\\/output\\.txt$/i.test(trimmed) || /^obs_[a-z0-9_]+$/i.test(trimmed) || /^cap_[a-z0-9_]+$/i.test(trimmed) || trimmed.startsWith(\"/tmp/\") || trimmed.startsWith(\"/private/tmp/\") || trimmed.includes(\"/var/folders/\") || trimmed === \"workspace\") return null;",
-        "\t\tif (/[\\u4e00-\\u9fff\\u3400-\\u4dbf\\u3040-\\u30ff\\uac00-\\ud7af]/.test(trimmed)) return null;"
-      ].join("\n");
-      if (content.includes(rawHeuristicNodeFor) && !content.includes("/.system_generated/")) {
-        content = content.replace(rawHeuristicNodeFor, patchedHeuristicNodeFor);
-        patches.heuristicNoiseFilter = "patched_heuristic_noise_filter";
-        fileChanged = true;
-      }
-
-      const rawHeuristicReturn =
-        '\t\tfor (let i = 0; i + 1 < fileNodes.length; i++) link(fileNodes[i], fileNodes[i + 1]);\n\t}\n\treturn {\n\t\tnodes,\n\t\tedges\n\t};';
-      const patchedHeuristicReturn = [
-        "\t\tfor (let i = 0; i + 1 < fileNodes.length; i++) link(fileNodes[i], fileNodes[i + 1]);",
-        "\t}",
-        "\tconst linkedHeuristicIds = new Set();",
-        "\tfor (const edge of edges) {",
-        "\t\tlinkedHeuristicIds.add(edge.sourceNodeId);",
-        "\t\tlinkedHeuristicIds.add(edge.targetNodeId);",
-        "\t}",
-        "\treturn {",
-        "\t\tnodes: nodes.filter((n) => linkedHeuristicIds.has(n.id)),",
-        "\t\tedges",
-        "\t};"
-      ].join("\n");
-      if (content.includes(rawHeuristicReturn)) {
-        content = content.replace(rawHeuristicReturn, patchedHeuristicReturn);
-        patches.heuristicNoOrphans = "patched_heuristic_no_orphans";
-        fileChanged = true;
-      }
-
-      // Guard mem::graph-extract against maintenance lock (except DIRECT_GRAPH_XML) and auto-extracted isolated nodes
-      const rawGraphExtractStart =
-        '\tsdk.registerFunction("mem::graph-extract", async (data) => {\n\t\tconst kv = await pinGraphState(state);\n\t\tif (!data.observations || data.observations.length === 0) return {';
-      const patchedGraphExtractStart = [
-        '\tsdk.registerFunction("mem::graph-extract", async (data) => {',
-        '\t\tconst kv = await pinGraphState(state);',
-        '\t\tif (!data.observations || data.observations.length === 0) return {',
-        '\t\t\tsuccess: false,',
-        '\t\t\terror: "No observations provided"',
-        '\t\t};',
-        '\t\tconst isDirectXml = data.observations.some((o) => o && o.title === "DIRECT_GRAPH_XML");',
-        '\t\tconst lockFile = join(process.env["AGENTMEMORY_DATA_DIR"] || join(homedir(), ".agentmemory"), "maintenance.lock");',
-        '\t\tif (!isDirectXml && existsSync(lockFile)) return { success: true, nodesAdded: 0, edgesAdded: 0, skipped: "maintenance_locked" };'
-      ].join("\n");
-      const rawGraphExtractPrefix =
-        '\tsdk.registerFunction("mem::graph-extract", async (data) => {\n\t\tconst kv = await pinGraphState(state);\n\t\tif (!data.observations || data.observations.length === 0) return {\n\t\t\tsuccess: false,\n\t\t\terror: "No observations provided"\n\t\t};';
-      if (content.includes(rawGraphExtractPrefix) && !content.includes("isDirectXml")) {
-        content = content.replace(rawGraphExtractPrefix, patchedGraphExtractStart);
-        patches.graphExtractLockGuard = "patched_graph_extract_lock";
-        fileChanged = true;
-      }
-
-      const rawParseXmlConcat =
-        '\t\t\t\tconst parsed = parseGraphXml(await provider.compress(GRAPH_EXTRACTION_SYSTEM, prompt), obsIds);\n\t\t\t\tnodes = nodes.concat(parsed.nodes);\n\t\t\t\tedges = edges.concat(parsed.edges);';
-      const patchedParseXmlConcat = [
-        "\t\t\t\tconst parsed = parseGraphXml(await provider.compress(GRAPH_EXTRACTION_SYSTEM, prompt), obsIds);",
-        "\t\t\t\tif (isDirectXml || data.allowIsolated === true) {",
-        "\t\t\t\t\tnodes = nodes.concat(parsed.nodes);",
-        "\t\t\t\t\tedges = edges.concat(parsed.edges);",
-        "\t\t\t\t} else {",
-        "\t\t\t\t\tconst linkedParsedIds = new Set();",
-        "\t\t\t\t\tfor (const edge of parsed.edges) { linkedParsedIds.add(edge.sourceNodeId); linkedParsedIds.add(edge.targetNodeId); }",
-        "\t\t\t\t\tnodes = nodes.concat(parsed.nodes.filter((n) => linkedParsedIds.has(n.id)));",
-        "\t\t\t\t\tedges = edges.concat(parsed.edges);",
-        "\t\t\t\t}"
-      ].join("\n");
-      if (content.includes(rawParseXmlConcat) && !content.includes("linkedParsedIds")) {
-        content = content.replace(rawParseXmlConcat, patchedParseXmlConcat);
-        patches.llmNoOrphans = "patched_llm_no_orphans";
-        fileChanged = true;
-      }
-
-      // Stop event::session::stopped from re-extracting old session observations on every turn
-      const rawSessionStopped =
-        '\t\ttry {\n\t\t\tconst compressed = (await kv.list(KV.observations(data.sessionId))).filter((o) => o.title);\n\t\t\tif (compressed.length > 0) fireVoid("mem::graph-extract", { observations: compressed });\n\t\t} catch (err) {';
-      const patchedSessionStopped = [
-        "\t\ttry {",
-        '\t\t\tconst lockFile = join(process.env["AGENTMEMORY_DATA_DIR"] || join(homedir(), ".agentmemory"), "maintenance.lock");',
-        "\t\t\tif (!existsSync(lockFile)) {",
-        '\t\t\t\tconst gmKey = "graph_wm:" + data.sessionId;',
-        "\t\t\t\tconst wm = await kv.get(KV.config, gmKey).catch(() => null);",
-        '\t\t\t\tconst defaultFloor = new Date(Date.now() - 10 * 60 * 1000).toISOString();',
-        '\t\t\t\tconst lastIso = typeof wm?.at === "string" ? wm.at : defaultFloor;',
-        '\t\t\t\tconst allObs = await kv.list(KV.observations(data.sessionId));',
-        '\t\t\t\tconst compressed = allObs.filter((o) => o && o.title && o.title !== "DIRECT_GRAPH_XML" && (o.compressedAt || o.createdAt || "") > lastIso);',
-        "\t\t\t\tif (compressed.length > 0) {",
-        '\t\t\t\t\tconst newestIso = compressed.reduce((acc, o) => { const ts = o.compressedAt || o.createdAt || ""; return ts > acc ? ts : acc; }, lastIso);',
-        '\t\t\t\t\tawait kv.set(KV.config, gmKey, { at: newestIso || new Date().toISOString() }).catch(() => {});',
-        '\t\t\t\t\tfireVoid("mem::graph-extract", { observations: compressed });',
-        "\t\t\t\t}",
-        "\t\t\t}",
-        "\t\t} catch (err) {"
-      ].join("\n");
-      if (content.includes(rawSessionStopped)) {
-        content = content.replace(rawSessionStopped, patchedSessionStopped);
-        patches.sessionStoppedWatermark = "patched_session_stopped_watermark";
-        fileChanged = true;
-      }
-
-      if (fileChanged) {
+      if (changed) {
         try {
           fs.writeFileSync(fullPath, content, "utf8");
         } catch {}
@@ -2400,43 +3390,45 @@ async function runOptimizeRam(secret) {
   try {
     const patches = applySystemAndRamPatches({ tuneRamEnv: true });
     const engine = await createGraphKvEngine("graph-linker-optimize-ram");
+    let dedupReport;
+    let pruneReport;
+    let reclaimReport;
+    let sweepRes;
+    try {
+      // 1. Run 5-Layer Deduplication (collapses XML-escaped clones & error duplicates)
+      dedupReport = await executeDeduplication(engine);
 
-    // 1. Run 5-Layer Deduplication (collapses XML-escaped clones & error duplicates)
-    const dedupReport = await executeDeduplication(engine);
+      // 2. Prune transient scratch & hallucination nodes into Cold Graveyard
+      pruneReport = await executePrune(engine, {
+        includeHallucinations: true,
+        includeStale: false
+      });
 
-    // 2. Prune transient scratch & hallucination nodes into Cold Graveyard
-    const pruneReport = await executePrune(engine, {
-      includeHallucinations: true,
-      includeStale: false
-    });
+      // 3. Reclaim dead retrieval tombstones, empty roots & orphaned lookup keys without hitting 64 MiB frame limit
+      reclaimReport = await reclaimDeadRetrievalAndOrphanKeys(engine, {
+        graveyardPath: GRAVEYARD_PATH,
+        scanStateStoreFile: true
+      });
 
-    // 3. Clean orphaned node-degree and name-index keys that reference non-existent node IDs
-    const allNodes = (await engine.kvList("mem:graph:nodes")) || [];
-    const validNodeIds = new Set(allNodes.filter(Boolean).map((n) => n.id));
-    const allEdges = (await engine.kvList("mem:graph:edges")) || [];
+      // Trigger session sweep & snapshot rebuild
+      sweepRes = await engine.worker
+        .trigger({
+          namespace: III_NAMESPACE,
+          function_id: "mem::session-sweep",
+          payload: {}
+        })
+        .catch(() => null);
 
-    // Recompute exact degrees
-    const degMap = new Map();
-    for (const e of allEdges) {
-      if (!e) continue;
-      degMap.set(e.sourceNodeId, (degMap.get(e.sourceNodeId) || 0) + 1);
-      degMap.set(e.targetNodeId, (degMap.get(e.targetNodeId) || 0) + 1);
-    }
-
-    // Trigger session sweep & snapshot rebuild
-    const sweepRes = await engine.worker
-      .trigger({
+      await engine.worker.trigger({
         namespace: III_NAMESPACE,
-        function_id: "mem::session-sweep",
-        payload: {}
-      })
-      .catch(() => null);
-
-    await engine.worker.trigger({
-      namespace: III_NAMESPACE,
-      function_id: "mem::graph-snapshot-rebuild",
-      payload: { force: true }
-    });
+        function_id: "mem::graph-snapshot-rebuild",
+        payload: { force: true }
+      });
+    } finally {
+      if (engine?.worker?.shutdown) {
+        await engine.worker.shutdown().catch(() => {});
+      }
+    }
 
     // Link any newly surfaced boundary nodes in the 500-node window
     const afterState = await queryGraph(secret);
@@ -2474,6 +3466,7 @@ async function runOptimizeRam(secret) {
           systemPatches: patches,
           deduplication: dedupReport,
           coldGraveyardPruning: pruneReport,
+          reclaimReport,
           sessionSweep: sweepRes,
           boundaryEdgesLinked,
           graphViewer: {
@@ -2820,15 +3813,17 @@ async function rebuildSnapshot(secret, options = {}) {
 }
 
 /**
- * Token-Saving Incremental Log Inspector & Self-Healer (v3.0, #1662 / #1674)
+ * Token-Saving Incremental Log Inspector & Self-Healer (v4.3)
  */
 async function inspectAndHealLogs(secret, options = {}) {
   const MAX_DELTA_BYTES_PER_FILE = 16 * 1024;
-  let cursorState = { version: "3.0", files: {} };
+  const cursorPath = options.cursorPath || LOG_CURSOR_PATH;
+  const logPaths = options.logPaths || getLogPaths();
+  let cursorState = { version: VERSION, files: {} };
 
-  if (!options.resetCursor && fs.existsSync(LOG_CURSOR_PATH)) {
+  if (!options.resetCursor && fs.existsSync(cursorPath)) {
     try {
-      const parsed = JSON.parse(fs.readFileSync(LOG_CURSOR_PATH, "utf8"));
+      const parsed = JSON.parse(fs.readFileSync(cursorPath, "utf8"));
       if (parsed && typeof parsed.files === "object") cursorState = parsed;
     } catch {}
   }
@@ -2839,7 +3834,7 @@ async function inspectAndHealLogs(secret, options = {}) {
   let totalBytesRead = 0;
   let skippedAlreadyReadCount = 0;
 
-  for (const logPath of LOG_PATHS) {
+  for (const logPath of logPaths) {
     const label = path.basename(logPath);
     if (!fs.existsSync(logPath)) {
       fileReports.push({
@@ -2907,11 +3902,19 @@ async function inspectAndHealLogs(secret, options = {}) {
       }
     }
 
+    const scanText =
+      label === "engine.log"
+        ? deltaText.replace(
+            /^.*(?:iii::telemetry with_parent_headers|OpenTelemetry layer not found).*$/gm,
+            ""
+          )
+        : deltaText;
+
     const matchedInFile = [];
-    if (deltaText) {
+    if (scanText.trim()) {
       if (
         /uncaughtException|unhandledRejection|\[@agentmemory\/mcp\] fatal/i.test(
-          deltaText
+          scanText
         )
       ) {
         detectedIssues.add("mcp_shim_crash");
@@ -2919,35 +3922,47 @@ async function inspectAndHealLogs(secret, options = {}) {
       }
       if (
         /Graph index.*paused|needs-migration|Graph index counts are unavailable/i.test(
-          deltaText
+          scanText
         )
       ) {
         detectedIssues.add("graph_index_paused");
         matchedInFile.push("graph_index_paused");
       }
-      if (/No LLM provider chosen|AGENTMEMORY_LLM_PROVIDER/i.test(deltaText)) {
+      if (/No LLM provider chosen|AGENTMEMORY_LLM_PROVIDER/i.test(scanText)) {
         detectedIssues.add("llm_provider_missing");
         matchedInFile.push("llm_provider_missing");
       }
-      if (/OPENAI_API_KEY_FOR_LLM/i.test(deltaText)) {
+      if (/OPENAI_API_KEY_FOR_LLM/i.test(scanText)) {
         detectedIssues.add("deprecated_openai_api_key_for_llm");
         matchedInFile.push("deprecated_openai_api_key_for_llm");
       }
       if (
-        /OpenAI response hit max_tokens|finish_reason.*length/i.test(deltaText)
+        /OpenAI response hit max_tokens|finish_reason.*length/i.test(scanText)
       ) {
         detectedIssues.add("truncated_openai_reply");
         matchedInFile.push("truncated_openai_reply");
       }
       if (
-        /orphan sweep left shards behind|orphan_generation_sweep/i.test(deltaText)
+        /orphan sweep left shards behind|orphan_generation_sweep/i.test(scanText)
       ) {
         detectedIssues.add("orphan_index_shards");
         matchedInFile.push("orphan_index_shards");
       }
-      if (/EADDRINUSE|compose\.pid|stale pid/i.test(deltaText)) {
+      if (/EADDRINUSE|compose\.pid|stale pid/i.test(scanText)) {
         detectedIssues.add("stale_pid_or_port_conflict");
         matchedInFile.push("stale_pid_or_port_conflict");
+      }
+      if (/payload_too_large/i.test(scanText)) {
+        detectedIssues.add("ipc_payload_too_large");
+        matchedInFile.push("ipc_payload_too_large");
+      }
+      if (/\[Router\].*returned 404/i.test(scanText)) {
+        detectedIssues.add("router_dead_model_404");
+        matchedInFile.push("router_dead_model_404");
+      }
+      if (/\[Router\].*returned 413/i.test(scanText)) {
+        detectedIssues.add("router_groq_413");
+        matchedInFile.push("router_groq_413");
       }
     }
 
@@ -3000,16 +4015,25 @@ async function inspectAndHealLogs(secret, options = {}) {
   }
 
   if (detectedIssues.has("truncated_openai_reply")) {
-    autoHealedActions.push("verified_smart_router_v3.0_finish_reason_length_failover");
+    autoHealedActions.push("verified_smart_router_v4.3_finish_reason_length_failover");
+  }
+  if (detectedIssues.has("ipc_payload_too_large")) {
+    autoHealedActions.push("verified_v4.3_list_keys_chunk_fallback");
+  }
+  if (detectedIssues.has("router_dead_model_404")) {
+    autoHealedActions.push("verified_smart_router_v4.3_404_long_cooldown");
+  }
+  if (detectedIssues.has("router_groq_413")) {
+    autoHealedActions.push("verified_smart_router_v4.3_groq_8500_char_cap");
   }
 
   try {
-    fs.mkdirSync(path.dirname(LOG_CURSOR_PATH), { recursive: true });
-    fs.writeFileSync(LOG_CURSOR_PATH, JSON.stringify(cursorState, null, 2), "utf8");
+    fs.mkdirSync(path.dirname(cursorPath), { recursive: true });
+    fs.writeFileSync(cursorPath, JSON.stringify(cursorState, null, 2), "utf8");
   } catch {}
 
   return {
-    cursorFile: LOG_CURSOR_PATH,
+    cursorFile: cursorPath,
     totalUnreadBytesRead: totalBytesRead,
     skippedUnchangedFiles: skippedAlreadyReadCount,
     detectedIssues: Array.from(detectedIssues),
@@ -3019,8 +4043,9 @@ async function inspectAndHealLogs(secret, options = {}) {
 }
 
 /**
- * One-Shot Maintenance (v3.0):
- * - Self-Patches maxReads: 4096, parseAttrs XML Entity Decode, & .env RAM limits
+ * One-Shot Maintenance (v4.3):
+ * - Self-Patches 0.9.33 dist files (maxReads: 4096, parseAttrs + parseTemporalGraphXml XML decode,
+ *   MAX_HEURISTIC_EDGES_PER_OBS=4, audit obsIds cap, dual-path maintenance.lock) & .env RAM limits
  * - Incremental Delta Log Inspection & Auto-Heal (0-token repeat reads)
  * - Spool Drain + Abandoned Session Sweep (#1645) + Orphaned Index Generation Check (#1256)
  * - Bounded Graph Stats (#1260) + Retrieval Index Auto-Resume + Snapshot Rebuild
@@ -3073,8 +4098,9 @@ async function runHeal(secret) {
     orphanIndexGenerationSweep: "checked_on_boot",
     boundedGraphStats: null
   };
+  let engine = null;
   try {
-    const engine = await createGraphKvEngine("graph-linker-heal");
+    engine = await createGraphKvEngine("graph-linker-heal");
     const [sweepRes, orphanMarker, boundedStats] = await Promise.all([
       engine.worker
         .trigger({
@@ -3111,7 +4137,12 @@ async function runHeal(secret) {
         totalEdges: boundedStats.totalEdges
       };
     }
-  } catch {}
+  } catch {
+  } finally {
+    if (engine?.worker?.shutdown) {
+      await engine.worker.shutdown().catch(() => {});
+    }
+  }
 
   await rebuildSnapshot(secret);
   const graphState = await queryGraph(secret);
@@ -3590,7 +4621,7 @@ function toFiniteIntOrNegativeOne(value) {
 }
 
 /**
- * Evaluates v4.0 verification invariants deterministically for --verify-json [--strict].
+ * Evaluates v4.3 verification invariants deterministically for --verify-json [--strict].
  */
 function evaluateVerifyInvariants(metrics, strict = false) {
   const unlinkedCount = toFiniteIntOrNegativeOne(metrics?.unlinkedCount);
@@ -3598,6 +4629,10 @@ function evaluateVerifyInvariants(metrics, strict = false) {
   const incompleteRecords = toFiniteIntOrNegativeOne(metrics?.incompleteRecords);
   const auditReducible = toFiniteIntOrNegativeOne(metrics?.auditReducible);
   const truncated = Boolean(metrics?.truncated);
+  const budgetExhausted =
+    typeof metrics?.budgetExhausted === "boolean"
+      ? metrics.budgetExhausted
+      : truncated;
 
   const checks = {
     viewLinked: unlinkedCount === 0,
@@ -3605,7 +4640,8 @@ function evaluateVerifyInvariants(metrics, strict = false) {
     indexComplete: incompleteRecords === 0,
     auditClean: auditReducible === 0,
     untruncated: !truncated,
-    strictBudgetOk: !strict || !truncated
+    budgetWithinLimit: !budgetExhausted,
+    strictBudgetOk: !strict || !budgetExhausted
   };
 
   const verified =
@@ -3619,7 +4655,7 @@ function evaluateVerifyInvariants(metrics, strict = false) {
 }
 
 /**
- * Non-destructive v4.0 verification gate (--verify-json [--strict]).
+ * Non-destructive v4.3 verification gate (--verify-json [--strict]).
  */
 async function runVerifyJson(deps = {}, options = {}) {
   const secret = deps.secret ?? getSecret();
@@ -3665,6 +4701,11 @@ async function runVerifyJson(deps = {}, options = {}) {
       audit.summary?.estimatedNodesReducible
     );
     const truncated = Boolean(graphState.data?.truncated);
+    const budget = estimateSubgraphReadCost(
+      graphState.nodes,
+      audit.allEdges || graphState.edges || []
+    );
+    const budgetExhausted = Boolean(budget.wouldTruncate);
     const maintenanceLockActive = fs.existsSync(maintenanceLockPath);
     const coverage =
       (statsData?.coverage && statsData.coverage !== "unknown"
@@ -3684,7 +4725,8 @@ async function runVerifyJson(deps = {}, options = {}) {
         globalDeg0Count,
         incompleteRecords,
         auditReducible,
-        truncated
+        truncated,
+        budgetExhausted
       },
       strict
     );
@@ -3699,6 +4741,11 @@ async function runVerifyJson(deps = {}, options = {}) {
         incompleteRecords,
         auditReducible,
         truncated,
+        pageTruncated: truncated,
+        budgetExhausted,
+        estimatedReads: budget.estimatedReads,
+        maxReads: budget.maxReads,
+        headroomReads: budget.headroomReads,
         maintenanceLockActive,
         coverage,
         indexState: indexData?.state || indexData?.control?.status || "unknown",
@@ -3769,6 +4816,8 @@ async function main() {
     "--rename",
     "--prune",
     "--restore",
+    "--reclaim-dead",
+    "--graveyard-compact",
     "--optimize-ram",
     "--delete",
     "--heal",
@@ -3799,6 +4848,9 @@ async function main() {
     "--status",
     "--audit",
     "--dedup",
+    "--restore",
+    "--reclaim-dead",
+    "--graveyard-compact",
     "--simulate-budget",
     "--compact-edges",
     "--suggest-merges",
@@ -4009,31 +5061,38 @@ async function main() {
     const includeStale = args.includes("--include-stale");
     const includeHallucinations = !args.includes("--no-hallucinations");
     const engine = await createGraphKvEngine("graph-linker-prune");
-    const report = await executePrune(engine, {
-      days,
-      includeStale,
-      includeHallucinations
-    });
+    let report;
+    try {
+      report = await executePrune(engine, {
+        days,
+        includeStale,
+        includeHallucinations
+      });
+    } finally {
+      if (engine?.worker?.shutdown) {
+        await engine.worker.shutdown().catch(() => {});
+      }
+    }
     const after = await queryGraph(secret);
-    console.log(
-      JSON.stringify(
-        {
-          version: VERSION,
-          ...report,
-          viewNodes: after.nodes.length,
-          viewEdges: after.edges.length,
-          remainingUnlinked: after.unlinked.length
-        },
-        null,
-        2
-      )
+    emitJsonOutput(
+      {
+        version: VERSION,
+        ...report,
+        viewNodes: after.nodes.length,
+        viewEdges: after.edges.length,
+        remainingUnlinked: after.unlinked.length
+      },
+      minifyOutput
     );
+    restoreConsole();
     process.exit(0);
   }
 
   if (mode === "--restore") {
-    await runRestore(args.slice(1));
-    return;
+    const report = await runRestore(args.slice(1));
+    emitJsonOutput({ version: VERSION, ...report }, minifyOutput);
+    restoreConsole();
+    process.exit(0);
   }
 
   if (mode === "--optimize-ram") {
@@ -4217,8 +5276,9 @@ async function main() {
       const limit = parseFlagNumber(args, "--limit", 250);
       const targetMaxReads = parseFlagNumber(args, "--target-reads", 3800);
       const queryLimit = parseFlagNumber(args, "--query-limit", 500);
+      const global = args.includes("--global");
       const report = await withGraphDeps("graph-linker-simulate-budget", secret, (deps) =>
-        runBudgetSimulation(deps, { limit, targetMaxReads, queryLimit })
+        runBudgetSimulation(deps, { limit, targetMaxReads, queryLimit, global })
       );
       emitJsonOutput({ version: VERSION, ...report }, minifyOutput);
       return;
@@ -4230,9 +5290,36 @@ async function main() {
       const limit = parseFlagNumber(args, "--limit", 250);
       const queryLimit = parseFlagNumber(args, "--query-limit", 500);
       const compact = !args.includes("--full");
+      const global = args.includes("--global");
       const report = await withGraphDeps("graph-linker-compact-edges", secret, (deps) =>
-        compactRedundantEdges(deps, { dryRun, targetMaxReads, limit, queryLimit, compact })
+        compactRedundantEdges(deps, { dryRun, targetMaxReads, limit, queryLimit, compact, global })
       );
+      emitJsonOutput({ version: VERSION, ...report }, minifyOutput);
+      return;
+    }
+
+    if (mode === "--reclaim-dead") {
+      const dryRun = args.includes("--dry-run");
+      const scanStateStoreFile = !args.includes("--no-store-scan");
+      const report = await withGraphDeps("graph-linker-reclaim-dead", secret, (deps) =>
+        reclaimDeadRetrievalAndOrphanKeys(deps.engine, {
+          dryRun,
+          graveyardPath: GRAVEYARD_PATH,
+          scanStateStoreFile
+        })
+      );
+      emitJsonOutput({ version: VERSION, ...report }, minifyOutput);
+      return;
+    }
+
+    if (mode === "--graveyard-compact") {
+      const dryRun = args.includes("--dry-run");
+      const days = parseFlagNumber(args, "--days", 14);
+      const report = compactGraveyardFile({
+        graveyardPath: GRAVEYARD_PATH,
+        days,
+        dryRun
+      });
       emitJsonOutput({ version: VERSION, ...report }, minifyOutput);
       return;
     }
@@ -4421,16 +5508,36 @@ export {
   HALLUCINATION_REGEX,
   CJK_REGEX,
   CJK_CANONICAL_MAP,
+  DIST_PATCH_KEYS,
   getSecret,
+  getLogPaths,
   stripLoneSurrogates,
   unescapeXml,
   escapeXml,
   normalizeRelation,
   projectRecord,
+  INVENTORY_POSTINGS,
+  token,
+  recordKey,
+  rootKey,
+  membershipKey,
+  listScopeWithFallback,
+  createApplyRetrievalRecord,
+  deleteNodeMembershipKeys,
   createGraphKvEngine,
+  parseJsonlText,
   appendToGraveyard,
   readGraveyard,
   writeGraveyard,
+  listGraveyardArchivePaths,
+  readArchivedGraveyardEntries,
+  compactGraveyardFile,
+  restoreGraveyardEntries,
+  runRestore,
+  reclaimDeadRetrievalAndOrphanKeys,
+  applyDistContentPatches,
+  applySystemAndRamPatches,
+  inspectAndHealLogs,
   getErrorFingerprint,
   isXmlEntityCorrupted,
   normalizeSoftHyphens,

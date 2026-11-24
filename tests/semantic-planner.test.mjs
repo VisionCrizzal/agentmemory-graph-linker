@@ -638,3 +638,37 @@ test("runApplyAndCompactCycle executes autoSafe merges, temporal links, edge com
     fs.rmSync(tmpDir, { recursive: true, force: true });
   }
 });
+
+test("v4.3 PLANNER_VERSION and applySemanticMergePlan clean composite mem:graph:membership keys", async () => {
+  assert.equal(PLANNER_VERSION, "4.3");
+
+  const nodes = [
+    { id: "gn_keep", type: "concept", name: "KeepNode", aliases: [], sourceObservationIds: ["o1"], properties: {} },
+    { id: "gn_merge", type: "concept", name: "MergeMe", aliases: [], sourceObservationIds: ["o2"], properties: {} }
+  ];
+  const engine = createSemanticMockEngine({ nodes, edges: [] });
+  const adjKey = JSON.stringify(["adjacency", "gn_merge"]);
+  const nameIdxKey = JSON.stringify(["mem:graph:name-index", "concept|MergeMe"]);
+  const keepAdjKey = JSON.stringify(["adjacency", "gn_keep"]);
+  await engine.kvSet("mem:graph:membership", adjKey, { buildId: "b1", revision: 1 });
+  await engine.kvSet("mem:graph:membership", nameIdxKey, { buildId: "b1", revision: 1 });
+  await engine.kvSet("mem:graph:membership", "gn_merge", { legacy: true });
+  await engine.kvSet("mem:graph:membership", keepAdjKey, { buildId: "b1", revision: 1 });
+
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "agm-membership-test-"));
+  const graveyardPath = path.join(tmpDir, "graveyard.jsonl");
+  try {
+    const res = await applySemanticMergePlan(
+      { engine, graveyardPath, rebuildSnapshot: async () => {} },
+      [{ keep: "gn_keep", merge: "gn_merge" }],
+      { graveyardPath }
+    );
+    assert.equal(res.mergedCount, 1);
+    assert.equal(await engine.kvGet("mem:graph:membership", adjKey), null);
+    assert.equal(await engine.kvGet("mem:graph:membership", nameIdxKey), null);
+    assert.equal(await engine.kvGet("mem:graph:membership", "gn_merge"), null);
+    assert.deepEqual(await engine.kvGet("mem:graph:membership", keepAdjKey), { buildId: "b1", revision: 1 });
+  } finally {
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});

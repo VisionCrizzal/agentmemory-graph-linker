@@ -342,7 +342,18 @@ function canSafelyCompactEdge(edge, workingDeg, strongCountMap, minDegree) {
   return strongU > 0 || strongV > 0 || degU >= 6 || degV >= 6;
 }
 
-function buildCompactionReason(edge, degU, degV, afterU, afterV, strongU, strongV, readSavings, minDegree) {
+function buildCompactionReason(
+  edge,
+  degU,
+  degV,
+  afterU,
+  afterV,
+  strongU,
+  strongV,
+  readSavings,
+  minDegree,
+  inPageEndpoints = 1
+) {
   const weight = getEdgeWeight(edge);
   const evidence = [];
   if (strongU > 0 || strongV > 0) {
@@ -351,10 +362,12 @@ function buildCompactionReason(edge, degU, degV, afterU, afterV, strongU, strong
   if (degU >= 6 || degV >= 6) {
     evidence.push(`hub degree >= 6 (src=${degU}, dst=${degV})`);
   }
+  const locationDesc = inPageEndpoints === 0 ? "in global store" : "incident to pageNodes hub";
+  const savingsDesc = inPageEndpoints === 0 ? "frees ~9 KV records" : `saves ${readSavings} KV reads`;
   return (
-    `low-weight heuristic related_to (weight=${weight.toFixed(2)}) incident to pageNodes hub; ` +
+    `low-weight heuristic related_to (weight=${weight.toFixed(2)}) ${locationDesc}; ` +
     `${evidence.join(" & ")}; endpoints stay >= ${minDegree} (${degU}->${afterU}, ${degV}->${afterV}); ` +
-    `saves ${readSavings} KV reads`
+    savingsDesc
   );
 }
 
@@ -367,7 +380,8 @@ function planSafeEdgeCompactions({
   limit = DEFAULT_COMPACTION_LIMIT,
   minDegree = MIN_SAFE_DEGREE,
   hotHubsLimit = DEFAULT_HOT_HUBS_LIMIT,
-  stopAtTarget = true
+  stopAtTarget = true,
+  global = false
 }) {
   const safeMinDegree = Math.max(MIN_SAFE_DEGREE, Math.floor(Number(minDegree) || MIN_SAFE_DEGREE));
   const beforeCost = estimateSubgraphReadCost(pageNodes, allEdges, {
@@ -384,20 +398,23 @@ function planSafeEdgeCompactions({
     if (!isLowWeightHeuristicEdge(edge)) continue;
     const inSrc = pageNodeIds.has(edge.sourceNodeId);
     const inDst = pageNodeIds.has(edge.targetNodeId);
-    if (!inSrc && !inDst) continue;
+    if (!global && !inSrc && !inDst) continue;
 
     if (!canSafelyCompactEdge(edge, stats.degMap, stats.strongCountMap, safeMinDegree)) {
       continue;
     }
 
     const sameEndpoint = edge.sourceNodeId === edge.targetNodeId;
-    const inPageEndpoints = sameEndpoint ? 1 : Number(inSrc) + Number(inDst);
+    const inPageEndpoints = sameEndpoint ? Number(inSrc) : Number(inSrc) + Number(inDst);
     const readSavings = 2 * inPageEndpoints;
     const degU = stats.degMap.get(edge.sourceNodeId) || 0;
     const degV = stats.degMap.get(edge.targetNodeId) || 0;
+    const maxEndpointDeg = Math.max(degU, degV);
     const hubPageDeg = sameEndpoint
       ? degU
-      : Math.max(inSrc ? degU : 0, inDst ? degV : 0);
+      : inSrc || inDst
+      ? Math.max(inSrc ? degU : 0, inDst ? degV : 0)
+      : maxEndpointDeg;
     const weight = getEdgeWeight(edge);
     const createdAtMs =
       typeof edge.createdAt === "string" && Number.isFinite(Date.parse(edge.createdAt))
@@ -413,16 +430,32 @@ function planSafeEdgeCompactions({
       inPageEndpoints,
       readSavings,
       hubPageDeg,
+      maxEndpointDeg,
       weight,
       createdAtMs
     });
   }
 
+  const effectiveStopAtTarget = global ? false : stopAtTarget;
   const neededReads = Math.max(0, beforeCost.estimatedReads - targetMaxReads);
   const preferHighSavings =
-    stopAtTarget && neededReads > 0 && (limit <= 0 || outOfViewUpperSavings < neededReads || neededReads > limit * 2);
+    !global &&
+    effectiveStopAtTarget &&
+    neededReads > 0 &&
+    (limit <= 0 || outOfViewUpperSavings < neededReads || neededReads > limit * 2);
 
   rawEligible.sort((a, b) => {
+    if (global) {
+      if (a.inPageEndpoints !== b.inPageEndpoints) {
+        return a.inPageEndpoints - b.inPageEndpoints;
+      }
+      if (b.maxEndpointDeg !== a.maxEndpointDeg) {
+        return b.maxEndpointDeg - a.maxEndpointDeg;
+      }
+      if (a.weight !== b.weight) return a.weight - b.weight;
+      if (a.createdAtMs !== b.createdAtMs) return a.createdAtMs - b.createdAtMs;
+      return String(a.edge.id).localeCompare(String(b.edge.id));
+    }
     if (preferHighSavings) {
       if (b.readSavings !== a.readSavings) return b.readSavings - a.readSavings;
     } else if (a.inPageEndpoints !== b.inPageEndpoints) {
@@ -442,7 +475,7 @@ function planSafeEdgeCompactions({
 
   for (const cand of rawEligible) {
     if (selected.length >= limit) break;
-    if (stopAtTarget && projectedReads <= targetMaxReads) break;
+    if (effectiveStopAtTarget && projectedReads <= targetMaxReads) break;
 
     const edge = cand.edge;
     if (!canSafelyCompactEdge(edge, workingDeg, stats.strongCountMap, safeMinDegree)) {
@@ -498,7 +531,8 @@ function planSafeEdgeCompactions({
         strongU,
         strongV,
         cand.readSavings,
-        safeMinDegree
+        safeMinDegree,
+        cand.inPageEndpoints
       )
     });
   }
@@ -605,6 +639,7 @@ export async function runBudgetSimulation(deps = {}, options = {}) {
       : MIN_SAFE_DEGREE
   );
 
+  const globalMode = Boolean(options.global);
   const inputs = await resolveGraphInputs(deps, options);
   const plan = planSafeEdgeCompactions({
     pageNodes: inputs.pageNodes,
@@ -615,7 +650,8 @@ export async function runBudgetSimulation(deps = {}, options = {}) {
     limit,
     minDegree,
     hotHubsLimit: options.hotHubsLimit,
-    stopAtTarget: false
+    stopAtTarget: false,
+    global: globalMode
   });
 
   // Also calculate exact target-driven read count if compacted down to targetMaxReads
@@ -633,6 +669,7 @@ export async function runBudgetSimulation(deps = {}, options = {}) {
 
   return {
     status: "simulated",
+    scope: globalMode ? "global" : "page",
     queryLimit: inputs.queryLimit,
     liveQueryAvailable: inputs.liveQueryAvailable,
     truncated,
@@ -652,6 +689,7 @@ export async function runBudgetSimulation(deps = {}, options = {}) {
     estimatedReadsSaved:
       plan.beforeCost.estimatedReads - plan.afterCost.estimatedReads,
     candidateCount: candidates.length,
+    estimatedKvRecordsFreed: candidates.length * 9,
     candidates
   };
 }
@@ -693,6 +731,7 @@ export async function compactRedundantEdges(
   );
   const graveyardPath =
     options?.graveyardPath || deps?.graveyardPath || getDefaultGraveyardPath();
+  const globalMode = Boolean(options?.global);
 
   const inputs = await resolveGraphInputs(deps, options);
   const plan = planSafeEdgeCompactions({
@@ -704,7 +743,8 @@ export async function compactRedundantEdges(
     limit,
     minDegree,
     hotHubsLimit: options?.hotHubsLimit,
-    stopAtTarget: true
+    stopAtTarget: true,
+    global: globalMode
   });
 
   const plannedDescriptors = plan.selected.map(({ edge: _edge, ...rest }) => rest);
@@ -719,6 +759,7 @@ export async function compactRedundantEdges(
   if (dryRun) {
     return {
       status: "dry_run",
+      scope: globalMode ? "global" : "page",
       dryRun: true,
       targetMaxReads,
       limit,
@@ -733,6 +774,7 @@ export async function compactRedundantEdges(
       liveTruncatedBefore: inputs.liveTruncated,
       selectedCount: plannedDescriptors.length,
       compactedCount: 0,
+      estimatedKvRecordsFreed: plannedDescriptors.length * 9,
       graveyardEntriesWritten: 0,
       graveyardFile: graveyardPath,
       affectedNodeCount: affectedNodeIds.size,
@@ -745,6 +787,7 @@ export async function compactRedundantEdges(
   if (plan.selected.length === 0) {
     return {
       status: "nothing_to_compact",
+      scope: globalMode ? "global" : "page",
       dryRun: false,
       targetMaxReads,
       limit,
@@ -759,6 +802,7 @@ export async function compactRedundantEdges(
       liveTruncatedAfter: inputs.liveTruncated,
       selectedCount: 0,
       compactedCount: 0,
+      estimatedKvRecordsFreed: 0,
       graveyardEntriesWritten: 0,
       graveyardFile: graveyardPath,
       affectedNodeCount: 0,
@@ -899,6 +943,7 @@ export async function compactRedundantEdges(
 
   return {
     status: "compacted",
+    scope: globalMode ? "global" : "page",
     dryRun: false,
     targetMaxReads,
     limit,
@@ -914,6 +959,7 @@ export async function compactRedundantEdges(
     liveTruncatedAfter,
     selectedCount: plannedDescriptors.length,
     compactedCount: plannedDescriptors.length,
+    estimatedKvRecordsFreed: plannedDescriptors.length * 9,
     graveyardEntriesWritten,
     graveyardFile: graveyardPath,
     affectedNodeCount: affectedNodeIds.size,
