@@ -11,6 +11,11 @@ import {
   VERSION,
   USAGE_TEXT,
   INVENTORY_POSTINGS,
+  RETRIEVAL_DATA_SHARD_COUNT,
+  isGraphScope,
+  retrievalDataShardScope,
+  retrievalDataScope,
+  resolveRetrievalDataBinPaths,
   token,
   recordKey,
   rootKey,
@@ -154,8 +159,8 @@ test("classifyNodeDomain and determineSemanticRelation classify domains and rela
   );
 });
 
-test("evaluateVerifyInvariants and runVerifyJson enforce non-destructive v4.3 verification gates", async () => {
-  assert.equal(VERSION, "4.3");
+test("evaluateVerifyInvariants and runVerifyJson enforce non-destructive v4.4 verification gates", async () => {
+  assert.equal(VERSION, "4.4");
   // Backward-compatible fallback when budgetExhausted is omitted
   assert.equal(
     evaluateVerifyInvariants(
@@ -275,21 +280,44 @@ test("evaluateVerifyInvariants and runVerifyJson enforce non-destructive v4.3 ve
     );
 
     assert.equal(report.status, "verified");
-    assert.equal(report.version, "4.3");
+    assert.equal(report.version, "4.4");
     assert.equal(report.invariants.unlinkedCount, 0);
     assert.equal(report.invariants.globalDeg0Count, 0);
     assert.equal(report.invariants.incompleteRecords, 0);
     assert.equal(report.invariants.auditReducible, 0);
     assert.equal(report.invariants.pageTruncated, Boolean(queryOverrides.truncated));
     assert.equal(report.invariants.budgetExhausted, false);
+    assert.equal(report.invariants.indexSchema, null);
+    assert.equal(report.invariants.singleScopeBytes, null);
     assert.ok(report.invariants.estimatedReads <= report.invariants.maxReads);
     assert.equal(report.checks.indexComplete, true);
     assert.equal(report.checks.budgetWithinLimit, true);
     assert.equal(report.checks.strictBudgetOk, true);
   }
+
+  const schema3Report = await runVerifyJson(
+    {
+      engine: {
+        ...mockEngine,
+        async kvGet(bucket, key) {
+          if (bucket === "mem:graph:retrieval-control" && key === "current") {
+            return { buildId: "b3", schema: 3 };
+          }
+          return null;
+        }
+      },
+      secret: "mock-secret",
+      baseUrl: "http://mock.local",
+      fetchImpl: makeMockFetch({ ready: true, state: "ready", singleScopeBytes: 524288, incompleteRecords: 0 }),
+      maintenanceLockPath: path.join(os.tmpdir(), "nonexistent-lock-file.lock")
+    },
+    { strict: true }
+  );
+  assert.equal(schema3Report.invariants.indexSchema, 3);
+  assert.equal(schema3Report.invariants.singleScopeBytes, 524288);
 });
 
-test("CLI --help prints v4.3 usage and unknown flags exit non-zero without touching live DB", async () => {
+test("CLI --help prints v4.4 usage and unknown flags exit non-zero without touching live DB", async () => {
   const isolatedDataDir = path.join(os.tmpdir(), `agm-isolated-${process.pid}`);
   const isolatedEnv = {
     ...process.env,
@@ -300,7 +328,7 @@ test("CLI --help prints v4.3 usage and unknown flags exit non-zero without touch
   const { stdout } = await execFileAsync(process.execPath, [GRAPH_LINKER_PATH, "--help"], {
     env: isolatedEnv
   });
-  assert.match(stdout, /AgentMemory Graph Linker v4\.3/);
+  assert.match(stdout, /AgentMemory Graph Linker v4\.4/);
   assert.match(stdout, /--verify-json/);
   assert.match(stdout, /--simulate-budget/);
   assert.match(stdout, /--compact-edges/);
@@ -324,7 +352,7 @@ test("CLI --help prints v4.3 usage and unknown flags exit non-zero without touch
     (err) => {
       assert.notEqual(err.code, 0);
       assert.match(err.stderr, /Unknown flag: --not-a-valid-flag/);
-      assert.match(err.stderr, /AgentMemory Graph Linker v4\.3/);
+      assert.match(err.stderr, /AgentMemory Graph Linker v4\.4/);
       return true;
     }
   );
@@ -728,6 +756,304 @@ test("v4.3 inspectAndHealLogs strips engine.log OTel noise and detects 404/413/p
     assert.equal(second.totalUnreadBytesRead, 0);
     assert.equal(second.skippedUnchangedFiles, 2);
   } finally {
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test("v4.4 isGraphScope and retrievalDataScope handle 64-shard schema 3 and schema 2 compatibility", () => {
+  assert.equal(RETRIEVAL_DATA_SHARD_COUNT, 64);
+
+  // Canonical scopes + all 64 shards
+  assert.equal(isGraphScope("mem:graph:nodes"), true);
+  assert.equal(isGraphScope("mem:graph:retrieval-data"), true);
+  assert.equal(isGraphScope("mem:graph:retrieval-control"), true);
+  for (let i = 0; i < 64; i++) {
+    const hex = i.toString(16).padStart(2, "0");
+    const shard = retrievalDataShardScope(i);
+    assert.equal(shard, `mem:graph:retrieval-data:shard:${hex}`);
+    assert.equal(isGraphScope(shard), true);
+  }
+
+  // Invalid shard suffixes and non-graph scopes
+  for (const bad of [
+    "mem:graph:retrieval-data:shard:zz",
+    "mem:graph:retrieval-data:shard:0",
+    "mem:graph:retrieval-data:shard:000",
+    "mem:graph:retrieval-data:shard:AA",
+    "mem:graph:retrieval-data:shard:00:extra",
+    "mem:graph:retrieval-data:other",
+    "mem:obs:123",
+    "",
+    null,
+    42
+  ]) {
+    assert.equal(isGraphScope(bad), false, `expected false for ${String(bad)}`);
+  }
+
+  // Schema 2 & omitted/null schema route to legacy unsharded scope
+  for (const ctrl of [null, undefined, {}, { schema: null }, { schema: undefined }, { schema: 2 }]) {
+    assert.equal(retrievalDataScope(ctrl, "b:record:node:deadbeef"), "mem:graph:retrieval-data");
+  }
+
+  // Schema 3 deterministic modulo-64 routing by last 2 hex chars
+  const s3 = { buildId: "b_s3", schema: 3 };
+  assert.equal(retrievalDataScope(s3, "b_s3:record:node:abcdef00"), "mem:graph:retrieval-data:shard:00");
+  assert.equal(retrievalDataScope(s3, "b_s3:record:node:abcdef3f"), "mem:graph:retrieval-data:shard:3f");
+  assert.equal(retrievalDataScope(s3, "b_s3:record:node:abcdef40"), "mem:graph:retrieval-data:shard:00");
+  assert.equal(retrievalDataScope(s3, "b_s3:root:deadbeefff"), "mem:graph:retrieval-data:shard:3f");
+  assert.equal(retrievalDataScope(s3, "b_s3:entry:p1:1234a5"), "mem:graph:retrieval-data:shard:25");
+
+  // Invalid keys under schema 3 and unsupported schema numbers must throw
+  assert.throws(() => retrievalDataScope(s3, "invalid-key-zz"), /Invalid graph retrieval data key for schema 3/);
+  assert.throws(() => retrievalDataScope(s3, "x"), /Invalid graph retrieval data key for schema 3/);
+  assert.throws(() => retrievalDataScope(s3, undefined), /Invalid graph retrieval data key for schema 3/);
+  assert.throws(() => retrievalDataScope({ schema: 4 }, "abcdef00"), /Unsupported graph retrieval index schema: 4/);
+  assert.throws(() => retrievalDataScope({ schema: 1 }, "abcdef00"), /Unsupported graph retrieval index schema: 1/);
+});
+
+test("v4.4 createApplyRetrievalRecord routes schema 3 reads/writes/deletes across shards and preserves schema", async () => {
+  const shardStores = new Map();
+  const ctrlStore = new Map();
+  const ops = [];
+  const controlSchema3 = {
+    buildId: "b_s3_apply",
+    schema: 3,
+    revision: 0,
+    nodes: 0,
+    edges: 0,
+    historyEdges: 0,
+    incompleteRecords: 0,
+    nodesByType: {},
+    edgesByType: {}
+  };
+
+  const getBucketMap = (bucket) => {
+    if (!shardStores.has(bucket)) shardStores.set(bucket, new Map());
+    return shardStores.get(bucket);
+  };
+
+  const apply = createApplyRetrievalRecord({
+    kvGet: async (bucket, key) => {
+      ops.push(["get", bucket, key]);
+      if (bucket === "mem:graph:retrieval-control") return ctrlStore.get(key) ?? null;
+      assert.notEqual(bucket, "mem:graph:retrieval-data", "schema 3 must never read unsharded scope");
+      assert.equal(bucket, retrievalDataScope(controlSchema3, key));
+      return shardStores.get(bucket)?.get(key) ?? null;
+    },
+    kvSet: async (bucket, key, val) => {
+      ops.push(["set", bucket, key]);
+      if (bucket === "mem:graph:retrieval-control") {
+        ctrlStore.set(key, structuredClone(val));
+        return;
+      }
+      assert.notEqual(bucket, "mem:graph:retrieval-data", "schema 3 must never write unsharded scope");
+      assert.equal(bucket, retrievalDataScope(controlSchema3, key));
+      getBucketMap(bucket).set(key, structuredClone(val));
+    },
+    kvDelete: async (bucket, key) => {
+      ops.push(["del", bucket, key]);
+      if (bucket === "mem:graph:retrieval-control") {
+        ctrlStore.delete(key);
+        return;
+      }
+      assert.notEqual(bucket, "mem:graph:retrieval-data", "schema 3 must never delete unsharded scope");
+      assert.equal(bucket, retrievalDataScope(controlSchema3, key));
+      shardStores.get(bucket)?.delete(key);
+    }
+  });
+
+  const nodeObj = {
+    id: "gn_s3_1",
+    type: "concept",
+    name: "ShardTestAlpha",
+    properties: {},
+    sourceObservationIds: ["obs_s3_1"],
+    createdAt: "2026-11-29T00:00:00Z"
+  };
+
+  const { next: ctrlAfterInsert } = await apply(controlSchema3, "node", "gn_s3_1", nodeObj);
+  assert.equal(ctrlAfterInsert.schema, 3);
+  assert.equal(ctrlAfterInsert.nodes, 1);
+
+  const recKey = recordKey(controlSchema3.buildId, "node", "gn_s3_1");
+  const invRootKey = rootKey(controlSchema3.buildId, token("nodes", ""));
+  const nameRootKey = rootKey(controlSchema3.buildId, token("name", "ShardTestAlpha"));
+  const recBucket = retrievalDataScope(controlSchema3, recKey);
+  const invBucket = retrievalDataScope(controlSchema3, invRootKey);
+  const nameBucket = retrievalDataScope(controlSchema3, nameRootKey);
+
+  assert.ok(shardStores.size >= 2, `expected writes across multiple shards, got ${shardStores.size}`);
+  assert.ok(shardStores.get(recBucket)?.has(recKey));
+  assert.equal(shardStores.get(invBucket)?.get(invRootKey)?.count, 1);
+  assert.equal(shardStores.get(nameBucket)?.get(nameRootKey)?.count, 1);
+
+  const { next: ctrlAfterDelete } = await apply(ctrlAfterInsert, "node", "gn_s3_1", null);
+  assert.equal(ctrlAfterDelete.schema, 3);
+  assert.equal(ctrlAfterDelete.nodes, 0);
+  assert.equal(shardStores.get(recBucket)?.has(recKey), false, "deleted record must not leave tombstone");
+  assert.equal(shardStores.get(nameBucket)?.has(nameRootKey), false, "empty non-inventory root must be deleted");
+  assert.deepEqual(shardStores.get(invBucket)?.get(invRootKey), { head: null, count: 0 });
+  assert.ok(ops.some(([op, b, k]) => op === "del" && b === recBucket && k === recKey));
+});
+
+test("v4.4 reclaimDeadRetrievalAndOrphanKeys and resolveRetrievalDataBinPaths handle multi-shard schema 3 stores", async () => {
+  const buildId = "b_reclaim_s3";
+  const control = { buildId, schema: 3 };
+  const scopeFor = (k) => retrievalDataScope(control, k);
+
+  const invPosting = Array.from(INVENTORY_POSTINGS)[0];
+  const invRootKey = rootKey(buildId, invPosting);
+  const deadGraveRecKey = recordKey(buildId, "node", "gn_dead_grave_s3");
+  const deadBinEdgeKey = recordKey(buildId, "edge", "ge_dead_bin_s3");
+  const deadEmptyRootKey = `${buildId}:root:dead_posting_00`;
+  const nowActiveRootKey = `${buildId}:root:revived_posting_01`;
+
+  const shardStores = new Map();
+  const putShard = (k, val) => {
+    const b = scopeFor(k);
+    if (!shardStores.has(b)) shardStores.set(b, new Map());
+    shardStores.get(b).set(k, val);
+  };
+  putShard(deadGraveRecKey, { row: null, postings: [] });
+  putShard(deadBinEdgeKey, { row: null, postings: [] });
+  putShard(deadEmptyRootKey, { head: null, count: 0 });
+  putShard(nowActiveRootKey, { head: "entry_s3_1", count: 1 });
+  putShard(invRootKey, { head: null, count: 0 });
+
+  const nodeDegrees = new Map([
+    ["gn_live", 1],
+    ["gn_orphan_deg", 2]
+  ]);
+  const nameIndex = new Map([
+    ["concept|LiveNode", "gn_live"],
+    ["concept|OrphanName", "gn_dead"]
+  ]);
+  const edgeKeys = new Map([
+    ["gn_live|gn_live|uses", "ge_live"],
+    ["gn_live|gn_dead|uses", "ge_dead"]
+  ]);
+
+  const generationId = "11111111-2222-3333-4444-555555555555";
+  const engine = {
+    generationId,
+    async kvList(bucket) {
+      if (bucket === "mem:graph:nodes") return [{ id: "gn_live", type: "concept", name: "LiveNode" }];
+      if (bucket === "mem:graph:edges") {
+        return [{ id: "ge_live", sourceNodeId: "gn_live", targetNodeId: "gn_live", type: "uses", isLatest: true }];
+      }
+      return [];
+    },
+    async kvListKeys(bucket) {
+      if (bucket === "mem:graph:node-degree") return Array.from(nodeDegrees.keys());
+      if (bucket === "mem:graph:name-index") return Array.from(nameIndex.keys());
+      if (bucket === "mem:graph:edge-key") return Array.from(edgeKeys.keys());
+      return [];
+    },
+    async kvGet(bucket, key) {
+      if (bucket === "mem:graph:retrieval-control") return control;
+      if (bucket.startsWith("mem:graph:retrieval-data:shard:")) {
+        assert.equal(bucket, scopeFor(key));
+        return shardStores.get(bucket)?.get(key) ?? null;
+      }
+      assert.notEqual(bucket, "mem:graph:retrieval-data", "schema 3 must never probe unsharded scope");
+      return null;
+    },
+    async kvDelete(bucket, key) {
+      if (bucket.startsWith("mem:graph:retrieval-data:shard:")) {
+        assert.equal(bucket, scopeFor(key));
+        shardStores.get(bucket)?.delete(key);
+      }
+      assert.notEqual(bucket, "mem:graph:retrieval-data", "schema 3 must never delete unsharded scope");
+      if (bucket === "mem:graph:node-degree") nodeDegrees.delete(key);
+      if (bucket === "mem:graph:name-index") nameIndex.delete(key);
+      if (bucket === "mem:graph:edge-key") edgeKeys.delete(key);
+    }
+  };
+
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "agm-reclaim-s3-test-"));
+  const stateStoreDir = path.join(tmpDir, "state_store.db");
+  fs.mkdirSync(stateStoreDir, { recursive: true });
+  const graveyardPath = path.join(tmpDir, "graveyard.jsonl");
+  const prevDataDir = process.env.AGENTMEMORY_DATA_DIR;
+  try {
+    fs.writeFileSync(
+      graveyardPath,
+      JSON.stringify({
+        kind: "node",
+        node: { id: "gn_dead_grave_s3", type: "concept", name: "DeadGraveS3", sourceObservationIds: [] }
+      }) + "\n"
+    );
+
+    const shardSnapshots = new Map();
+    const addToSnapshot = (k, val) => {
+      const hex = scopeFor(k).slice(-2);
+      if (!shardSnapshots.has(hex)) shardSnapshots.set(hex, {});
+      shardSnapshots.get(hex)[k] = val;
+    };
+    addToSnapshot(deadBinEdgeKey, { row: null, postings: [] });
+    addToSnapshot(deadEmptyRootKey, { head: null, count: 0 });
+    addToSnapshot(nowActiveRootKey, { head: null, count: 0 });
+    addToSnapshot(invRootKey, { head: null, count: 0 });
+
+    const genSuffix = `%3Ageneration%3A${encodeURIComponent(generationId)}`;
+    for (const [hex, obj] of shardSnapshots.entries()) {
+      const binFile = path.join(stateStoreDir, `mem%3Agraph%3Aretrieval-data%3Ashard%3A${hex}${genSuffix}.bin`);
+      fs.writeFileSync(binFile, Buffer.concat([Buffer.from(JSON.stringify(obj)), Buffer.from([0, 1, 2, 3])]));
+    }
+    assert.ok(shardSnapshots.size >= 2);
+
+    process.env.AGENTMEMORY_DATA_DIR = tmpDir;
+    const discovered = resolveRetrievalDataBinPaths(control, { scanStateStoreFile: true, generationId });
+    assert.equal(discovered.length, shardSnapshots.size);
+    assert.deepEqual(
+      resolveRetrievalDataBinPaths(control, {
+        retrievalDataFilePaths: [discovered[0], path.join(tmpDir, "missing.bin")]
+      }),
+      [discovered[0]]
+    );
+    const legacyBin = path.join(stateStoreDir, "mem%3Agraph%3Aretrieval-data.bin");
+    fs.writeFileSync(legacyBin, Buffer.from("{}"));
+    assert.deepEqual(
+      resolveRetrievalDataBinPaths({ buildId, schema: 2 }, { scanStateStoreFile: true }),
+      [legacyBin]
+    );
+    assert.deepEqual(resolveRetrievalDataBinPaths(control, { scanStateStoreFile: false }), []);
+
+    const dryReport = await reclaimDeadRetrievalAndOrphanKeys(engine, {
+      dryRun: true,
+      graveyardPath,
+      scanStateStoreFile: true
+    });
+    assert.equal(dryReport.status, "dry_run");
+    assert.equal(dryReport.indexSchema, 3);
+    assert.equal(dryReport.storeFileScanned, true);
+    assert.ok(dryReport.shardFilesScanned >= 2);
+    assert.equal(dryReport.totalKeysDeleted, 0);
+    assert.equal(dryReport.tombstoneNodesFound, 1);
+    assert.equal(dryReport.tombstoneEdgesFound, 1);
+    assert.equal(dryReport.emptyRootsFound, 1);
+
+    const liveReport = await reclaimDeadRetrievalAndOrphanKeys(engine, {
+      dryRun: false,
+      graveyardPath,
+      scanStateStoreFile: true
+    });
+    assert.equal(liveReport.status, "reclaimed");
+    assert.equal(liveReport.indexSchema, 3);
+    assert.equal(liveReport.storeFileScanned, true);
+    assert.ok(liveReport.shardFilesScanned >= 2);
+    assert.equal(liveReport.totalKeysDeleted, 6);
+    assert.equal(shardStores.get(scopeFor(deadGraveRecKey))?.has(deadGraveRecKey), false);
+    assert.equal(shardStores.get(scopeFor(deadBinEdgeKey))?.has(deadBinEdgeKey), false);
+    assert.equal(shardStores.get(scopeFor(deadEmptyRootKey))?.has(deadEmptyRootKey), false);
+    assert.equal(shardStores.get(scopeFor(nowActiveRootKey))?.has(nowActiveRootKey), true, "active root in live KV must be spared");
+    assert.equal(shardStores.get(scopeFor(invRootKey))?.has(invRootKey), true, "inventory root must never be deleted");
+    assert.equal(nodeDegrees.has("gn_orphan_deg"), false);
+    assert.equal(nameIndex.has("concept|OrphanName"), false);
+    assert.equal(edgeKeys.has("gn_live|gn_dead|uses"), false);
+  } finally {
+    if (prevDataDir === undefined) delete process.env.AGENTMEMORY_DATA_DIR;
+    else process.env.AGENTMEMORY_DATA_DIR = prevDataDir;
     fs.rmSync(tmpDir, { recursive: true, force: true });
   }
 });

@@ -1,4 +1,4 @@
-# AgentMemory Knowledge Graph Linker, Semantic Planner, Edge Compactor & Smart AI Router (v4.3)
+# AgentMemory Knowledge Graph Linker, Semantic Planner, Edge Compactor & Smart AI Router (v4.4)
 
 [![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](./LICENSE)
 [![Companion for AgentMemory](https://img.shields.io/badge/Companion%20For-rohitg00%2Fagentmemory-blue.svg)](https://github.com/rohitg00/agentmemory)
@@ -8,22 +8,23 @@
 > [!IMPORTANT]
 > **Yêu cầu hệ sinh thái / Điều kiện tiên quyết:**
 > Bộ công cụ này là skill bổ trợ thiết kế đặc thù cho dự án mã nguồn mở **[AgentMemory (`rohitg00/agentmemory`)](https://github.com/rohitg00/agentmemory)**.
-> Skill tương tác trực tiếp với daemon `@agentmemory/agentmemory` (`0.9.33` / `iii 0.25.1`), kết nối WebSocket (`ws://127.0.0.1:49134`) và đồ thị tri thức (`http://localhost:3113/#graph`). Máy cần cài đặt và chạy [AgentMemory](https://github.com/rohitg00/agentmemory) trước khi sử dụng.
+> Skill tương tác trực tiếp với daemon `@agentmemory/agentmemory` (`0.9.34` / `0.9.33` / `iii 0.25.1`), kết nối WebSocket (`ws://127.0.0.1:49134`) và đồ thị tri thức (`http://localhost:3113/#graph`). Máy cần cài đặt và chạy [AgentMemory](https://github.com/rohitg00/agentmemory) trước khi sử dụng.
 
-Bộ công cụ **Hybrid Neuro-Symbolic Antigravity Skill (`agentmemory-graph-linker` v4.3)** kèm **Task-Aware Smart AI Router** tối ưu cho **Gemini 4 Hydrogen** và `@agentmemory/agentmemory@0.9.33`: kết hợp kiểm toán 0 token, mô phỏng/nén cạnh theo trang hoặc toàn cục (`--simulate-budget`, `--compact-edges --global`), xóa sạch tombstone & root rỗng trong KV (`--reclaim-dead`), xoay vòng gzip Thùng Rác Lạnh & khôi phục cạnh/archive (`--graveyard-compact`, `--restore --from-archive`), xuất ứng viên rút gọn (`hubCatalog`, `--auto-safe`, `--pair-mode`, `clusters`), thực thi `--apply-and-compact`, tự vá `0.9.33` + lọc log OTel, và cổng kiểm định `--verify-json [--strict]`.
+Bộ công cụ **Hybrid Neuro-Symbolic Antigravity Skill (`agentmemory-graph-linker` v4.4)** kèm **Task-Aware Smart AI Router** tối ưu cho **Gemini 4 Hydrogen** và `@agentmemory/agentmemory@0.9.34` (64-shard schema 3 `#1840` + tương thích ngược schema 2): kết hợp kiểm toán 0 token, mô phỏng/nén cạnh theo trang hoặc toàn cục (`--simulate-budget`, `--compact-edges --global`), xóa sạch tombstone & root rỗng qua cả 64 shard (`--reclaim-dead`), xoay vòng gzip Thùng Rác Lạnh & khôi phục cạnh/archive (`--graveyard-compact`, `--restore --from-archive`), xuất ứng viên rút gọn (`hubCatalog`, `--auto-safe`, `--pair-mode`, `clusters`), thực thi `--apply-and-compact`, tự vá `0.9.33`/`0.9.34` + lọc log OTel, và cổng kiểm định `--verify-json [--strict]`.
 
 ---
 
-## ✨ Tính năng nổi bật (v4.3)
+## ✨ Tính năng nổi bật (v4.4)
 
 1. **Cổng Kiểm Định Bắt Buộc (`--verify-json [--strict]`)**:
-   - Kiểm tra bất biến không phá hủy dữ liệu qua `queryGraph`, `/agentmemory/graph/index`, `/agentmemory/graph/stats`, `performGraphAudit`, `estimateSubgraphReadCost` và `maintenance.lock` 2 đường dẫn.
-   - Xuất JSON (`status: "verified" | "failed"`, `version: "4.3"`, `invariants`, `checks`) và chỉ trả exit code `0` khi `unlinkedCount === 0 && globalDeg0Count === 0 && incompleteRecords === 0 && auditReducible === 0 && (!strict || !budgetExhausted)` (phân trang `pageTruncated` của top-500 không còn chặn nhầm `--strict`).
+   - Kiểm tra bất biến không phá hủy dữ liệu qua `queryGraph`, `/agentmemory/graph/index`, `/agentmemory/graph/stats`, `performGraphAudit`, `estimateSubgraphReadCost`, `mem:graph:retrieval-control` và `maintenance.lock` 2 đường dẫn.
+   - Xuất JSON (`status: "verified" | "failed"`, `version: "4.4"`, `invariants` gồm thêm `indexSchema` và `singleScopeBytes`, `checks`) và chỉ trả exit code `0` khi `unlinkedCount === 0 && globalDeg0Count === 0 && incompleteRecords === 0 && auditReducible === 0 && (!strict || !budgetExhausted)` (phân trang `pageTruncated` của top-500 không còn chặn nhầm `--strict`).
 2. **Mô Phỏng Ngân Sách Đọc & Nén Cạnh Trang/Toàn Cục (`--simulate-budget` & `--compact-edges [--global]`)**:
    - Tính toán chi phí đọc KV theo giới hạn `maxReads: 4096` (`8MB`), hỗ trợ `--global` để mô phỏng và dọn các cạnh heuristic `related_to` (`weight <= 0.45`) dư thừa trên các hub cũ ngoài trang top-500 vào `graveyard.jsonl` (`estimatedKvRecordsFreed`, mặc định dry-run; truyền `--apply` để thực thi).
    - Bảo vệ tuyệt đối `minDegree >= 2` và giữ nguyên các cạnh ngữ nghĩa mạnh (`fixes`, `depends_on`, `imports`, `modifies`, `uses` hoặc `weight >= 0.8`).
-3. **Thu Hồi Tombstone KV, Fallback Vượt Khung `64 MiB` & Gzip Thùng Rác Lạnh (`--reclaim-dead`, `--graveyard-compact`, `--restore`)**:
-   - Xóa hẳn `record:*` và `root:*` rỗng (trừ `nodes`/`edges`/`historyEdges`) bằng `kvDelete` thay vì ghi đè tombstone `{ row: null, postings: [] }`; `--reclaim-dead` thu hồi sạch tombstone cũ, root rỗng và `node-degree`/`name-index`/`edge-key` mồ côi mà không kích hoạt lỗi `payload_too_large` từ `state::list_keys`.
+3. **Định Tuyến 64-Shard Schema 3, Thu Hồi Tombstone KV, Fallback Vượt Khung `64 MiB` & Gzip Thùng Rác Lạnh (`--reclaim-dead`, `--graveyard-compact`, `--restore`)**:
+   - Định tuyến `createApplyRetrievalRecord`, `createGraphKvEngine` (`isGraphScope` gắn `:generation:<uuid>`) và `--reclaim-dead` qua đủ 64 scope `mem:graph:retrieval-data:shard:00..3f` trên `@agentmemory/agentmemory@0.9.34` schema 3 (`#1840`), đồng thời giữ tương thích ngược hoàn toàn với `0.9.33` schema 2 (`mem:graph:retrieval-data`).
+   - Xóa hẳn `record:*` và `root:*` rỗng (trừ `nodes`/`edges`/`historyEdges`) bằng `kvDelete` thay vì ghi đè tombstone `{ row: null, postings: [] }`; `--reclaim-dead` dùng `resolveRetrievalDataBinPaths` quét toàn bộ 64 file `.bin` shard (hoặc `.bin` cũ) để thu hồi sạch tombstone, root rỗng và `node-degree`/`name-index`/`edge-key` mồ côi mà không kích hoạt lỗi `payload_too_large` từ `state::list_keys`.
    - `listScopeWithFallback` tự chia chunk `state::get` khi vượt `64 MiB`; `applySemanticMergePlan` xóa đúng khóa tổ hợp `["adjacency", id]` & `["mem:graph:name-index", ...]` trong `mem:graph:membership`.
    - `--graveyard-compact [--days N]` nén log cũ trong `~/.agentmemory/graveyard.jsonl` thành `.jsonl.gz` theo tháng; `--restore` hỗ trợ khôi phục `kind: "edge"` và `--from-archive`.
 4. **Gộp Thực Thể Ngữ Nghĩa & Đồ Thị Bi-Temporal (`--suggest-merges`, `--merge-plan`, `--suggest-links`, `--apply-temporal`)**:
@@ -32,8 +33,8 @@ Bộ công cụ **Hybrid Neuro-Symbolic Antigravity Skill (`agentmemory-graph-li
 5. **14-Tier Task-Aware Smart AI Router v4.3 (`router/smart-router.mjs`)**:
    - Tách luồng nhanh `<observation>` (`gemini-3.1-flash-lite-preview`, `gemini-flash-lite-latest`, `openai/gpt-oss-20b`, `gemma-4-26b-a4b-it`, ...) khỏi luồng chính xác `<summary>` / `<entities>` / `<temporal_graph>` (`gemini-4-hydrogen`, `gemini-3-flash-preview`, `gemini-3.8-flash`, `gemini-flash-latest`, `openai/gpt-oss-120b`, ...).
    - Giới hạn `8.500` ký tự cho các tier Groq để chặn lỗi `413`, tinh chỉnh `computeCooldownMs` (`413 -> 0ms`, `404 -> 30m`, `400 tool_use_failed -> 15s`, Z Fold 3 -> `5m` cooldown / `3s` timeout), hỗ trợ `<temporal_graph>` + `<relationships/>`, và đọc `maintenance.lock` 2 đường dẫn.
-6. **Tự Vá `0.9.33`, Tối Ưu RAM `iii-engine` & Đọc Log Lọc Nhiễu OTel (`--optimize-ram`, `--heal`, `--logs`)**:
-   - `applyDistContentPatches` vá đủ 10 điểm trên `0.9.33` (`maxReads: 4096`, giải mã XML trong `parseAttrs` & `parseTemporalGraphXml`, `MAX_HEURISTIC_EDGES_PER_OBS = 4`, giới hạn `obsIds.slice(-32)` ở `mem::graph-extract` audit, và khóa 2 đường dẫn `maintenance.lock` ở `mem::graph-extract` & `event::session::stopped`).
+6. **Tự Vá `0.9.33`/`0.9.34`, Tối Ưu RAM `iii-engine` & Đọc Log Lọc Nhiễu OTel (`--optimize-ram`, `--heal`, `--logs`)**:
+   - `applyDistContentPatches` vá đủ 10 điểm trên `0.9.33`/`0.9.34` (`maxReads: 4096`, giải mã XML trong `parseAttrs` & `parseTemporalGraphXml`, `MAX_HEURISTIC_EDGES_PER_OBS = 4`, giới hạn `obsIds.slice(-32)` ở `mem::graph-extract` audit, và khóa 2 đường dẫn `maintenance.lock` ở `mem::graph-extract` & `event::session::stopped`).
    - `--logs` / `--heal` lọc nhiễu OTel ở `engine.log` và phát hiện `payload_too_large`, `404`, `413` từ Smart Router qua con trỏ `~/.agentmemory/.log-heal-cursor.json`.
 
 ---
@@ -45,21 +46,21 @@ agentmemory-graph-linker/
 ├── LICENSE                                        # Giấy phép mã nguồn mở MIT
 ├── README.md                                      # Tài liệu tiếng Anh (Mặc định)
 ├── README-VN.md                                   # Tài liệu tiếng Việt
-├── install.sh                                     # Script cài đặt tự động & vá hệ thống v4.3
+├── install.sh                                     # Script cài đặt tự động & vá hệ thống v4.4
 ├── skill/
 │   └── agentmemory-graph-linker/
-│       ├── SKILL.md                               # Skill Hybrid Neuro-Symbolic cho Gemini 4 Hydrogen (v4.3)
-│       ├── REFERENCE.md                           # Chi tiết ngân sách 4096, 5 tầng KV, semantic/temporal & changelog
+│       ├── SKILL.md                               # Skill Hybrid Neuro-Symbolic cho Gemini 4 Hydrogen (v4.4)
+│       ├── REFERENCE.md                           # Chi tiết ngân sách 4096, 5 tầng KV, schema 3 & changelog
 │       └── scripts/
-│           ├── graph-linker.mjs                   # CLI thực thi, thu hồi KV & cổng kiểm định (v4.3)
+│           ├── graph-linker.mjs                   # CLI thực thi, thu hồi 64-shard KV & cổng kiểm định (v4.4)
 │           ├── edge-compactor.mjs                 # Mô phỏng ngân sách đọc & nén cạnh trang/toàn cục an toàn
-│           └── semantic-planner.mjs               # Chấm điểm đồng nghĩa, gộp alias & liên kết bi-temporal (v4.3)
+│           └── semantic-planner.mjs               # Chấm điểm đồng nghĩa, gộp alias & liên kết bi-temporal (v4.4)
 ├── router/
 │   ├── smart-router.mjs                           # Task-Aware Smart AI Router v4.3 (đọc key từ ~/.agentmemory/.env)
 │   └── com.agentmemory.smartrouter.plist.example  # Mẫu LaunchAgent tự chạy ngầm trên macOS
 └── tests/
     ├── edge-compactor.test.mjs                    # Bộ test node:test cho mô phỏng ngân sách & nén cạnh
-    ├── graph-linker.test.mjs                      # Bộ test node:test cho vá 0.9.33, reclaim, graveyard & CLI
+    ├── graph-linker.test.mjs                      # Bộ test node:test cho schema 3/2, vá 0.9.33+, reclaim & CLI
     ├── semantic-planner.test.mjs                  # Bộ test node:test cho synonym scoring & gộp giới hạn
     └── smart-router.test.mjs                      # Bộ test node:test cho tiering, cooldowns, temporal XML & fallback
 ```
@@ -128,6 +129,9 @@ node "$SCRIPT" --verify-json --strict
 
 ## 📋 Changelog (Lịch sử phiên bản)
 
+- **v4.4 (2026-11-29)**:
+  - **Hỗ trợ 64-Shard Schema 3 cho `@agentmemory/agentmemory@0.9.34` (#1840)**: Bổ sung `RETRIEVAL_DATA_SHARD_COUNT = 64`, `isGraphScope`, `retrievalDataShardScope` và `retrievalDataScope(control, key)` để định tuyến `createApplyRetrievalRecord` và `createGraphKvEngine` (gắn hậu tố `:generation:<uuid>`) qua `mem:graph:retrieval-data:shard:00..3f` trên `schema: 3`, đồng thời giữ tương thích ngược hoàn toàn với `0.9.33` `schema: 2` (`mem:graph:retrieval-data`).
+  - **Thu hồi đa shard `.bin` & Telemetry chỉ mục**: Thêm `resolveRetrievalDataBinPaths` cho `--reclaim-dead` để quét toàn bộ 64 file `.bin` shard (kèm hậu tố generation) và kiểm tra sống/xóa tombstone & root rỗng đúng shard (`indexSchema`, `shardFilesScanned`); bổ sung `indexSchema` + `singleScopeBytes` vào `--verify-json` và `indexState` + `singleScopeBytes` vào `--status`, nâng `VERSION` / `PLANNER_VERSION` lên `"4.4"`.
 - **v4.3 (2026-11-24)**:
   - **Tương thích hoàn toàn `@agentmemory/agentmemory@0.9.33` & `iii 0.25.1`**: Mở rộng `applyDistContentPatches` đủ 10 bản vá (giải mã XML trong `parseTemporalGraphXml`, giảm `MAX_HEURISTIC_EDGES_PER_OBS = 4`, giới hạn `obsIds.slice(-32)` khi ghi `recordAudit` ở `mem::graph-extract`, và kiểm tra khóa 2 đường dẫn `AGENTMEMORY_DATA_DIR` + `~/.agentmemory` ở `mem::graph-extract` & `event::session::stopped`); thêm `listScopeWithFallback` tránh lỗi khung `64 MiB` (`payload_too_large`); và sửa xóa khóa tổ hợp `mem:graph:membership` ở `semantic-planner.mjs` / `graph-linker.mjs`.
   - **Xóa sạch Tombstone KV, Nén Toàn Cục & Xoay Vòng Thùng Rác Lạnh (`--reclaim-dead`, `--compact-edges --global`, `--graveyard-compact`)**: Dùng `kvDelete` thay vì ghi `{ row: null, postings: [] }` hoặc `{ head: null, count: 0 }` rỗng; thêm `--reclaim-dead` (kiểm tra sống lại từng key qua `kvGet` trước khi xóa); thêm `--global` cho `edge-compactor.mjs`; nén gzip các mục cũ trong `graveyard.jsonl` thành `.jsonl.gz` qua `--graveyard-compact`; hỗ trợ `--restore` cạnh (`kind: "edge"`) & `--from-archive`; và tách `pageTruncated` khỏi `budgetExhausted` trong `--verify-json --strict`.

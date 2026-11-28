@@ -1,4 +1,4 @@
-# AgentMemory Knowledge Graph Linker Reference (v4.3)
+# AgentMemory Knowledge Graph Linker Reference (v4.4)
 
 ## 1. The `maxReads: 4096` KV Budget Architecture
 
@@ -61,8 +61,10 @@ estimatedReads = 2 + pageNodes.length + 1 + pageNodes.length + sum(1 + 2 * globa
 
 In AgentMemory, every node and edge lives across **5 synchronized KV layers** inside the Rust `iii-engine` (scoped by active `generation` in `mem:graph:control`):
 
-1. **Retrieval Index Data (`mem:graph:retrieval-data`)**:
+1. **Retrieval Index Data (`mem:graph:retrieval-data` in schema 2 / `mem:graph:retrieval-data:shard:00`..`3f` in `@agentmemory/agentmemory@0.9.34` schema 3, #1840)**:
    - Stores projections under `${buildId}:record:${kind}:${sha256(JSON.stringify(id))}` and maintains doubly-linked LIFO posting lists (`${buildId}:root:${posting}` and `${buildId}:entry:${posting}:${memberId}`) for `nodes`, `edges`, `name`, `character`, `observation`, `adjacency`, `edgeKey`, and `edgeObservation`.
+   - Under **schema 3** (`control.schema === 3`), `retrievalDataScope(control, key)` hashes each key deterministically into one of `RETRIEVAL_DATA_SHARD_COUNT = 64` scopes via `parseInt(last2Hex, 16) % 64` (`mem:graph:retrieval-data:shard:00`..`3f`), keeping `singleScopeBytes` well below `iii`'s `64 MiB` transport frame limit; `isGraphScope(scope)` ensures `createGraphKvEngine` applies `:generation:<uuid>` to every shard scope too.
+   - Under **schema 2** (or mock controls omitting `schema`), `retrievalDataScope` falls back cleanly to `"mem:graph:retrieval-data"`.
    - Enforces **`MAX_POSTINGS = 192`** postings per record.
 2. **Retrieval Index Control (`mem:graph:retrieval-control`, key `"current"`)**:
    - Tracks `nodes`, `edges` (counting active edges where `isLatest !== false`), `nodesByType` (validated against the 13 canonical `CONTROL_NODE_TYPES` plus `otherTypes`), `edgesByType`, `incompleteRecords`, and `revision`.
@@ -130,27 +132,27 @@ In AgentMemory, every node and edge lives across **5 synchronized KV layers** in
 
 ### Verification Gate (`--verify-json [--strict]`)
 `runVerifyJson` & `evaluateVerifyInvariants` run a non-destructive read-only sweep combining `POST /agentmemory/graph/query` (`limit: 500`), `GET /agentmemory/graph/index`, `GET /agentmemory/graph/stats`, `performGraphAudit`, `estimateSubgraphReadCost`, and `maintenance.lock` status:
-- Returns `{ status: "verified" | "failed", version: "4.3", strict, invariants: { unlinkedCount, globalDeg0Count, incompleteRecords, auditReducible, truncated, pageTruncated, budgetExhausted, estimatedReads, maxReads, headroomReads, maintenanceLockActive, coverage, indexState, indexReady, viewNodes, viewEdges, totalStoreNodes, totalStoreEdges, ... }, checks: { viewLinked, globalConnected, indexComplete, auditClean, untruncated, budgetWithinLimit, strictBudgetOk, indexReady, maintenanceUnlocked } }`.
+- Returns `{ status: "verified" | "failed", version: "4.4", strict, invariants: { unlinkedCount, globalDeg0Count, incompleteRecords, auditReducible, truncated, pageTruncated, budgetExhausted, estimatedReads, maxReads, headroomReads, maintenanceLockActive, coverage, indexState, indexReady, indexSchema, singleScopeBytes, viewNodes, viewEdges, totalStoreNodes, totalStoreEdges, ... }, checks: { viewLinked, globalConnected, indexComplete, auditClean, untruncated, budgetWithinLimit, strictBudgetOk, indexReady, maintenanceUnlocked } }`.
 - Exits `0` iff `unlinkedCount === 0 && globalDeg0Count === 0 && incompleteRecords === 0 && auditReducible === 0 && (!strict || !budgetExhausted)`; otherwise exits `1`.
 - Note on `@agentmemory/agentmemory` pagination vs. read budget: `POST /agentmemory/graph/query { limit: 500 }` sets `truncated: true` whenever `totalStoreNodes > 500` (non-null cursor) OR `reader.exhausted` exceeds `maxReads: 4096`. v4.3 computes `budgetExhausted` directly via `estimateSubgraphReadCost(viewNodes, allEdges)` (`estimatedReads > 4096`), keeping `pageTruncated` informational so healthy stores with `> 500` nodes pass `--verify-json --strict` whenever `estimatedReads <= 4096`.
 
 ---
 
-## 7. Real `iii-engine` RAM, 0.9.33 Compatibility & Extraction Optimization (`--optimize-ram`, `--reclaim-dead`, `--heal`)
+## 7. Real `iii-engine` RAM, `0.9.33`/`0.9.34` Compatibility & Extraction Optimization (`--optimize-ram`, `--reclaim-dead`, `--heal`)
 
-Why AgentMemory grows in RAM/disk and drops frames on `@agentmemory/agentmemory@0.9.33` (`iii 0.25.1`):
+Why AgentMemory grows in RAM/disk and drops frames on `@agentmemory/agentmemory@0.9.33` / `0.9.34` (`iii 0.25.1`):
 - `state_store.db` is loaded completely into `state-0.22.22` worker RAM (~4x JSON-to-Rust expansion). Deleting nodes/edges historically overwrote `record:*` with `{ row: null, postings: [] }` tombstones and retained `{ head: null, count: 0 }` empty posting roots.
 - `worker-compose.yaml` sets `AGENTMEMORY_DATA_DIR=~/Library/Application Support/agentmemory`, while `graph-linker` / `smart-router` write `~/.agentmemory/maintenance.lock`.
-- `state::list_keys` on `mem:graph:retrieval-data` exceeds the 64 MiB (`67108864` byte) `iii` WebSocket limit.
+- `state::list_keys` on unsharded schema 2 `mem:graph:retrieval-data` exceeds the 64 MiB (`67108864` byte) `iii` WebSocket limit (`0.9.34` schema 3 shards retrieval data across 64 scopes to prevent single-scope frame bloat).
 
 `node graph-linker.mjs --optimize-ram` / `--heal` / `--reclaim-dead`:
 1. Tunes `~/.agentmemory/.env` with **`MAX_OBS_PER_SESSION=0`** (unlimited observations per session, preventing dead-letter drops) and `AGENTMEMORY_CAPTURE_OUTPUT_MAX=3500`.
-2. Patches `dist/*.mjs` across all 10 `0.9.33` anchors via `applyDistContentPatches`:
+2. Patches `dist/*.mjs` across all 10 `0.9.33`/`0.9.34` anchors via `applyDistContentPatches`:
    - `maxReads: 4096` (`8MB`), `parseAttrs` XML decoding, AND `parseTemporalGraphXml` XML attribute/property decoding.
    - **`MAX_HEURISTIC_EDGES_PER_OBS = 4`** (reduced from `12`) and **`mem::graph-extract` `obsIds.slice(-32)`** audit target cap.
    - **Dual-path `maintenance.lock` guards** checking both `AGENTMEMORY_DATA_DIR/maintenance.lock` and `~/.agentmemory/maintenance.lock` in `mem::graph-extract` and `event::session::stopped` (`graph_wm:<sessionId>`).
    - **`extractGraphHeuristics` & `mem::graph-extract` noise/orphan guard**: Normalizes NFKC + Unicode hyphens, drops scratch paths & unmapped CJK, and filters degree-0 orphan nodes unless `isDirectXml || allowIsolated === true`.
-3. `createApplyRetrievalRecord` uses `kvDelete` on `record:*` (`input === null`) and deletes empty non-inventory `root:*` (while preserving `nodes`/`edges`/`historyEdges` inventory roots). `--reclaim-dead` sweeps graveyard-derived + live-verified `.bin` tombstones/empty roots and orphaned `node-degree`/`name-index`/`edge-key` keys without calling `kvList` on `mem:graph:retrieval-data`. `listScopeWithFallback` chunks `state::get` by key whenever `payload_too_large` occurs.
+3. `createApplyRetrievalRecord` uses `kvDelete` on `record:*` (`input === null`) and deletes empty non-inventory `root:*` (while preserving `nodes`/`edges`/`historyEdges` inventory roots), routing via `retrievalDataScope(control, key)` across schema 2 or 64-shard schema 3. `--reclaim-dead` uses `resolveRetrievalDataBinPaths` to discover schema 2 `.bin` or schema 3 `mem%3Agraph%3Aretrieval-data%3Ashard%3A00..3f.bin` snapshots (including `:generation:<uuid>` suffixes), verifies every candidate live via `kvGet(scopeFor(key), key)`, and sweeps orphaned `node-degree`/`name-index`/`edge-key` keys without calling `kvList` on retrieval data. `listScopeWithFallback` chunks `state::get` by key whenever `payload_too_large` occurs.
 
 ---
 
@@ -172,6 +174,11 @@ Additional v4.3 router hardening:
 ---
 
 ## 9. Changelog
+
+### v4.4 (2026-11-29) — `@agentmemory/agentmemory@0.9.34` 64-Shard Schema 3 & Schema 2 Compatibility
+- **64-Shard Graph Retrieval Index Routing (#1840)**: Added `RETRIEVAL_DATA_SHARD_COUNT = 64`, `isGraphScope`, `retrievalDataShardScope`, and `retrievalDataScope(control, key)` matching `@agentmemory/agentmemory@0.9.34` 1-to-1; routes `createApplyRetrievalRecord` and `createGraphKvEngine` (`resolveScope` generation suffixing) across `mem:graph:retrieval-data:shard:00..3f` under `schema: 3` while preserving full `schema: 2` (`mem:graph:retrieval-data`) backward compatibility.
+- **Multi-Shard `.bin` Reclamation (`--reclaim-dead`)**: Added `resolveRetrievalDataBinPaths(control, options)` to scan all existing shard `.bin` files (`mem%3Agraph%3Aretrieval-data%3Ashard%3A00..3f.bin`, with optional `:generation:<uuid>` suffix) or legacy `.bin`, live-verifying and deleting every tombstone/empty root against its exact shard (`indexSchema`, `shardFilesScanned`).
+- **Index Telemetry in `--verify-json` & `--status`**: Exposed `indexSchema` and `singleScopeBytes` in `--verify-json` `invariants`, and `indexState` and `singleScopeBytes` in `--status`; bumped `VERSION` and `PLANNER_VERSION` to `"4.4"`.
 
 ### v4.3 (2026-11-24) — `@agentmemory/agentmemory@0.9.33` Compatibility, Zero-Tombstone Reclamation & Router v4.3
 - **Full `0.9.33` Dist Patch Suite (`applyDistContentPatches`)**: Added `parseTemporalGraphXml` XML decoding, `MAX_HEURISTIC_EDGES_PER_OBS = 4`, `mem::graph-extract` `obsIds.slice(-32)` audit cap, and dual-path `maintenance.lock` upgrades (checking both `AGENTMEMORY_DATA_DIR` and `~/.agentmemory`) in `mem::graph-extract` and `event::session::stopped`.

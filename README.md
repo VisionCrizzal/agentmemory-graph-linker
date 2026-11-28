@@ -1,4 +1,4 @@
-# AgentMemory Knowledge Graph Linker, Semantic Planner, Edge Compactor & Smart AI Router (v4.3)
+# AgentMemory Knowledge Graph Linker, Semantic Planner, Edge Compactor & Smart AI Router (v4.4)
 
 [![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](./LICENSE)
 [![Companion for AgentMemory](https://img.shields.io/badge/Companion%20For-rohitg00%2Fagentmemory-blue.svg)](https://github.com/rohitg00/agentmemory)
@@ -8,22 +8,23 @@
 > [!IMPORTANT]
 > **Prerequisite / Ecosystem Requirement:**
 > This toolkit is a companion skill built specifically for **[AgentMemory (`rohitg00/agentmemory`)](https://github.com/rohitg00/agentmemory)**.
-> It interacts directly with the `@agentmemory/agentmemory` daemon (`0.9.33` / `iii 0.25.1`), WebSocket (`ws://127.0.0.1:49134`), and Knowledge Graph (`http://localhost:3113/#graph`). You must have [AgentMemory](https://github.com/rohitg00/agentmemory) installed and running to use it.
+> It interacts directly with the `@agentmemory/agentmemory` daemon (`0.9.34` / `0.9.33` / `iii 0.25.1`), WebSocket (`ws://127.0.0.1:49134`), and Knowledge Graph (`http://localhost:3113/#graph`). You must have [AgentMemory](https://github.com/rohitg00/agentmemory) installed and running to use it.
 
-A **Hybrid Neuro-Symbolic Antigravity Skill (`agentmemory-graph-linker` v4.3)** and **Task-Aware Smart AI Router** engineered for **Gemini 4 Hydrogen** and `@agentmemory/agentmemory@0.9.33`. Pairs zero-token structural audits, page/global read-budget simulation (`maxReads: 4096`), compact clustered synonym/link extraction (`hubCatalog`, `--auto-safe`, `--pair-mode`), safe page/global edge compaction (`edge-compactor.mjs`), zero-tombstone KV lifecycle reclamation (`--reclaim-dead`), gzipped Cold Graveyard rotation & edge/archive restore (`--graveyard-compact`, `--restore --from-archive`), 5-layer semantic alias merging & bi-temporal linking (`semantic-planner.mjs`), single-command `--apply-and-compact` execution, and `0.9.33` dist self-patching / OTel-filtered log healing with `--verify-json [--strict]`.
+A **Hybrid Neuro-Symbolic Antigravity Skill (`agentmemory-graph-linker` v4.4)** and **Task-Aware Smart AI Router** engineered for **Gemini 4 Hydrogen** and `@agentmemory/agentmemory@0.9.34` (64-shard schema 3 `#1840` + full schema 2 backward compatibility). Pairs zero-token structural audits, page/global read-budget simulation (`maxReads: 4096`), compact clustered synonym/link extraction (`hubCatalog`, `--auto-safe`, `--pair-mode`), safe page/global edge compaction (`edge-compactor.mjs`), 64-shard schema 3 + schema 2 zero-tombstone KV lifecycle reclamation (`--reclaim-dead`), gzipped Cold Graveyard rotation & edge/archive restore (`--graveyard-compact`, `--restore --from-archive`), 5-layer semantic alias merging & bi-temporal linking (`semantic-planner.mjs`), single-command `--apply-and-compact` execution, and `0.9.33`/`0.9.34` dist self-patching / OTel-filtered log healing with `--verify-json [--strict]`.
 
 ---
 
-## ✨ Key Features (v4.3)
+## ✨ Key Features (v4.4)
 
 1. **Mandatory Verification Gate (`--verify-json [--strict]`)**:
-   - Runs non-destructive invariant checks across `queryGraph`, `/agentmemory/graph/index`, `/agentmemory/graph/stats`, `performGraphAudit`, `estimateSubgraphReadCost`, and dual-path `maintenance.lock`.
-   - Outputs structured JSON (`status: "verified" | "failed"`, `version: "4.3"`, `invariants`, `checks`) and exits `0` iff `unlinkedCount === 0 && globalDeg0Count === 0 && incompleteRecords === 0 && auditReducible === 0 && (!strict || !budgetExhausted)` (`pageTruncated` from 500-node cursor pagination no longer falsely blocks `--strict`).
+   - Runs non-destructive invariant checks across `queryGraph`, `/agentmemory/graph/index`, `/agentmemory/graph/stats`, `performGraphAudit`, `estimateSubgraphReadCost`, `mem:graph:retrieval-control`, and dual-path `maintenance.lock`.
+   - Outputs structured JSON (`status: "verified" | "failed"`, `version: "4.4"`, `invariants` including `indexSchema` and `singleScopeBytes`, `checks`) and exits `0` iff `unlinkedCount === 0 && globalDeg0Count === 0 && incompleteRecords === 0 && auditReducible === 0 && (!strict || !budgetExhausted)` (`pageTruncated` from 500-node cursor pagination no longer falsely blocks `--strict`).
 2. **Read-Budget Simulator & Page/Global Safe Edge Compaction (`--simulate-budget` & `--compact-edges`)**:
    - Models the `GraphIndexReader` `maxReads: 4096` (`8MB`) read cost across top-500 `pageNodes`, and adds `--global` to simulate or safely compact redundant low-weight `related_to` (`weight <= 0.45`) edges across historical hubs into `graveyard.jsonl` (`estimatedKvRecordsFreed`, dry-run by default; pass `--apply` to execute).
    - Strictly enforces `minDegree >= 2` so compaction never orphans nodes and preserves strong semantic edges (`fixes`, `depends_on`, `imports`, `modifies`, `uses`, or `weight >= 0.8`).
-3. **Tombstone Reclamation, `64 MiB` Chunked Fallback & Cold Graveyard Rotation (`--reclaim-dead`, `--graveyard-compact`, `--restore`)**:
-   - Deletes `record:*` entries and empty non-inventory `root:*` entries via `kvDelete` instead of leaving `{ row: null, postings: [] }` tombstones; `--reclaim-dead` purges historical retrieval tombstones, empty roots, and orphaned `node-degree`/`name-index`/`edge-key` keys safely without tripping the `64 MiB` `state::list_keys` IPC limit.
+3. **64-Shard Schema 3 Routing, Tombstone Reclamation, `64 MiB` Chunked Fallback & Cold Graveyard Rotation (`--reclaim-dead`, `--graveyard-compact`, `--restore`)**:
+   - Routes `createApplyRetrievalRecord`, `createGraphKvEngine` (`isGraphScope` generation suffixing), and `--reclaim-dead` across all 64 `mem:graph:retrieval-data:shard:00..3f` scopes under `@agentmemory/agentmemory@0.9.34` schema 3 (`#1840`) via `retrievalDataScope(control, key)`, while remaining backward compatible with `0.9.33` schema 2 (`mem:graph:retrieval-data`).
+   - Deletes `record:*` entries and empty non-inventory `root:*` entries via `kvDelete` instead of leaving `{ row: null, postings: [] }` tombstones; `--reclaim-dead` uses `resolveRetrievalDataBinPaths` to scan all 64 shard `.bin` files (or legacy `.bin`) and purge verified tombstones, empty roots, and orphaned `node-degree`/`name-index`/`edge-key` keys safely without tripping the `64 MiB` `state::list_keys` IPC limit.
    - `listScopeWithFallback` gracefully falls back to `state::list_keys` + chunked `state::get` on `payload_too_large`; `applySemanticMergePlan` cleans composite `["adjacency", id]` & `["mem:graph:name-index", ...]` keys in `mem:graph:membership`.
    - `--graveyard-compact [--days N]` compresses older `~/.agentmemory/graveyard.jsonl` rows to monthly `.jsonl.gz` archives while `--restore` supports `kind: "edge"` records and `--from-archive`.
 4. **Semantic Synonym Planning & Bi-Temporal Graph (`--suggest-merges`, `--merge-plan`, `--suggest-links`, `--apply-temporal`)**:
@@ -32,8 +33,8 @@ A **Hybrid Neuro-Symbolic Antigravity Skill (`agentmemory-graph-linker` v4.3)** 
 5. **14-Tier Task-Aware Smart AI Router v4.3 (`router/smart-router.mjs`)**:
    - Routes `<observation>` / `any` requests through a fast, high-quota chain (`gemini-3.1-flash-lite-preview`, `gemini-flash-lite-latest`, `openai/gpt-oss-20b`, `gemma-4-26b-a4b-it`, `gemma-4-31b-it`, ...) and `<summary>` / `<entities>` / `<temporal_graph>` requests through an accuracy-first chain (`gemini-4-hydrogen`, `gemini-3-flash-preview`, `gemini-3.8-flash`, `gemini-flash-latest`, `openai/gpt-oss-120b`, ...).
    - Enforces a per-target `8,500`-char prompt cap on Groq tiers (`413` prevention), smart cooldowns (`413 -> 0ms`, `404 -> 30m`, `400 tool_use_failed -> 15s`, Z Fold 3 -> `5m` cooldown / `3s` timeout), `<temporal_graph>` + self-closing `<relationships/>` handling, and dual-path `maintenance.lock` detection.
-6. **0.9.33 Self-Patches, RAM Optimization & OTel-Filtered Log Healing (`--optimize-ram`, `--heal`, `--logs`)**:
-   - `applyDistContentPatches` patches 10 `0.9.33` anchors: `maxReads: 4096`, `parseAttrs` & `parseTemporalGraphXml` XML decoding, `MAX_HEURISTIC_EDGES_PER_OBS = 4`, `mem::graph-extract` `obsIds.slice(-32)` audit cap, and dual-path `maintenance.lock` guards in `mem::graph-extract` and `event::session::stopped`.
+6. **0.9.33/0.9.34 Self-Patches, RAM Optimization & OTel-Filtered Log Healing (`--optimize-ram`, `--heal`, `--logs`)**:
+   - `applyDistContentPatches` patches 10 `0.9.33`/`0.9.34` anchors: `maxReads: 4096`, `parseAttrs` & `parseTemporalGraphXml` XML decoding, `MAX_HEURISTIC_EDGES_PER_OBS = 4`, `mem::graph-extract` `obsIds.slice(-32)` audit cap, and dual-path `maintenance.lock` guards in `mem::graph-extract` and `event::session::stopped`.
    - `--logs` / `--heal` strips `engine.log` OTel spam lines via cursor (`~/.agentmemory/.log-heal-cursor.json`) and flags `payload_too_large`, `404`, and `413` router errors.
 
 ---
@@ -45,21 +46,21 @@ agentmemory-graph-linker/
 ├── LICENSE                                        # MIT License
 ├── README.md                                      # English Documentation (Default)
 ├── README-VN.md                                   # Vietnamese Documentation (Tiếng Việt)
-├── install.sh                                     # Automated v4.3 installer & system patcher
+├── install.sh                                     # Automated v4.4 installer & system patcher
 ├── skill/
 │   └── agentmemory-graph-linker/
-│       ├── SKILL.md                               # Gemini 4 Hydrogen Hybrid Neuro-Symbolic skill (v4.3)
-│       ├── REFERENCE.md                           # Budget math, 5-layer KV, semantic/temporal design & changelog
+│       ├── SKILL.md                               # Gemini 4 Hydrogen Hybrid Neuro-Symbolic skill (v4.4)
+│       ├── REFERENCE.md                           # Budget math, 5-layer KV, schema 3 sharding & changelog
 │       └── scripts/
-│           ├── graph-linker.mjs                   # Executable CLI, KV lifecycle & verification gate (v4.3)
+│           ├── graph-linker.mjs                   # Executable CLI, 64-shard KV lifecycle & verify gate (v4.4)
 │           ├── edge-compactor.mjs                 # Read-budget simulator & page/global safe edge compactor
-│           └── semantic-planner.mjs               # Synonym scoring, alias merging & bi-temporal links (v4.3)
+│           └── semantic-planner.mjs               # Synonym scoring, alias merging & bi-temporal links (v4.4)
 ├── router/
 │   ├── smart-router.mjs                           # Task-Aware Smart AI Router v4.3 (reads ~/.agentmemory/.env)
 │   └── com.agentmemory.smartrouter.plist.example  # macOS LaunchAgent template
 └── tests/
     ├── edge-compactor.test.mjs                    # node:test suite for budget math & page/global compaction
-    ├── graph-linker.test.mjs                      # node:test suite for 0.9.33 patches, KV reclaim, graveyard & CLI
+    ├── graph-linker.test.mjs                      # node:test suite for schema 3/2, 0.9.33+ patches, reclaim & CLI
     ├── semantic-planner.test.mjs                  # node:test suite for synonym scoring & bounded merges
     └── smart-router.test.mjs                      # node:test suite for tiering, cooldowns, temporal XML & fallback
 ```
@@ -128,6 +129,9 @@ node "$SCRIPT" --verify-json --strict
 
 ## 📋 Changelog
 
+- **v4.4 (2026-11-29)**:
+  - **64-Shard Schema 3 Support for `@agentmemory/agentmemory@0.9.34` (#1840)**: Added `RETRIEVAL_DATA_SHARD_COUNT = 64`, `isGraphScope`, `retrievalDataShardScope`, and `retrievalDataScope(control, key)` to route `createApplyRetrievalRecord` and `createGraphKvEngine` (`:generation:<uuid>` suffixing) across `mem:graph:retrieval-data:shard:00..3f` under `schema: 3`, while retaining backward compatibility with `0.9.33` `schema: 2` (`mem:graph:retrieval-data`).
+  - **Multi-Shard `.bin` Reclamation & Index Telemetry**: Added `resolveRetrievalDataBinPaths` in `--reclaim-dead` to scan all 64 shard `.bin` snapshots (plus optional generation suffix) and verify/delete tombstones & empty roots in their exact shards (`indexSchema`, `shardFilesScanned`); added `indexSchema` + `singleScopeBytes` to `--verify-json` and `indexState` + `singleScopeBytes` to `--status`, and bumped `VERSION` / `PLANNER_VERSION` to `"4.4"`.
 - **v4.3 (2026-11-24)**:
   - **`@agentmemory/agentmemory@0.9.33` & `iii 0.25.1` Compatibility**: Updated `applyDistContentPatches` with 10 patches (`parseTemporalGraphXml` XML entity decoding, `MAX_HEURISTIC_EDGES_PER_OBS = 4`, `mem::graph-extract` `obsIds.slice(-32)` audit cap, dual-path `maintenance.lock` in `AGENTMEMORY_DATA_DIR` + `~/.agentmemory` across `mem::graph-extract` & `event::session::stopped`), added `listScopeWithFallback` for `64 MiB` `payload_too_large` frames, and fixed composite `mem:graph:membership` cleanup in `semantic-planner.mjs` & `graph-linker.mjs`.
   - **Zero-Tombstone KV Lifecycle & Global Edge Compaction (`--reclaim-dead`, `--compact-edges --global`, `--graveyard-compact`)**: Replaced `{ row: null, postings: [] }` tombstones and empty non-inventory roots with `kvDelete`, added `--reclaim-dead` (verifying every `.bin`/graveyard candidate live via `kvGet`), added `--global` scoping to `edge-compactor.mjs`, gzipped older `graveyard.jsonl` entries to `.jsonl.gz` (`--graveyard-compact`), supported edge & `--from-archive` recovery in `--restore`, and updated `--verify-json --strict` to separate informational `pageTruncated` from `budgetExhausted`.

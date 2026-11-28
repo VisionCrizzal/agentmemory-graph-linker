@@ -1,6 +1,6 @@
 #!/usr/bin/env node
 /**
- * AgentMemory Knowledge Graph Linker, Beautifier, Cleaner, Deduplicator & Healer (v4.3)
+ * AgentMemory Knowledge Graph Linker, Beautifier, Cleaner, Deduplicator & Healer (v4.4)
  * Hybrid Neuro-Symbolic / Verification-First & Token-Efficient Graph Toolkit for Antigravity
  *
  * Usage:
@@ -52,7 +52,7 @@ import {
   runApplyAndCompactCycle
 } from "./semantic-planner.mjs";
 
-const VERSION = "4.3";
+const VERSION = "4.4";
 
 const USAGE_TEXT = `AgentMemory Graph Linker v${VERSION}
 Usage:
@@ -232,6 +232,36 @@ const GRAPH_SCOPES = new Set([
   "mem:graph:index-migration",
   "mem:graph:index-manifest"
 ]);
+
+const RETRIEVAL_DATA_SHARD_COUNT = 64;
+const RETRIEVAL_DATA_SHARD_SUFFIX = /^:shard:[0-9a-f]{2}$/;
+
+function isGraphScope(scope) {
+  return (
+    GRAPH_SCOPES.has(scope) ||
+    (typeof scope === "string" &&
+      scope.startsWith("mem:graph:retrieval-data") &&
+      RETRIEVAL_DATA_SHARD_SUFFIX.test(scope.slice("mem:graph:retrieval-data".length)))
+  );
+}
+
+function retrievalDataShardScope(index) {
+  return `mem:graph:retrieval-data:shard:${index.toString(16).padStart(2, "0")}`;
+}
+
+function retrievalDataScope(control, key) {
+  if (!control || control.schema === undefined || control.schema === null || control.schema === 2) {
+    return "mem:graph:retrieval-data";
+  }
+  if (control.schema === 3) {
+    const suffix = typeof key === "string" ? /[a-f0-9]{2}$/.exec(key) : null;
+    if (!suffix) {
+      throw new Error(`Invalid graph retrieval data key for schema 3: ${key}`);
+    }
+    return retrievalDataShardScope(parseInt(suffix[0], 16) % RETRIEVAL_DATA_SHARD_COUNT);
+  }
+  throw new Error(`Unsupported graph retrieval index schema: ${control.schema}`);
+}
 
 // Immunity Whitelist ("Kim Bài Miễn Tử"): Node types that are NEVER auto-pruned
 const IMMUNE_NODE_TYPES = new Set([
@@ -430,14 +460,15 @@ async function listScopeWithFallback({ rawList, rawListKeys, rawGet, chunkSize =
 function createApplyRetrievalRecord({ kvGet, kvSet, kvDelete }) {
   /**
    * Plans and applies an atomic create / update / delete in mem:graph:retrieval-data
-   * and mem:graph:retrieval-control.
+   * (or its 64 sharded scopes under schema 3) and mem:graph:retrieval-control.
    * - input === null => deletes the record, unlinks all postings, and deletes empty non-inventory roots
    * - input === object => upserts the record and diffs oldPostings vs newPostings
    */
   return async function applyRetrievalRecord(control, kind, id, input) {
+    const scopeFor = (k) => retrievalDataScope(control, k);
     const writes = new Map();
     const read = async (key) =>
-      writes.has(key) ? writes.get(key) : await kvGet("mem:graph:retrieval-data", key);
+      writes.has(key) ? writes.get(key) : await kvGet(scopeFor(key), key);
     const put = (key, value) => writes.set(key, value);
 
     const rKey = recordKey(control.buildId, kind, id);
@@ -537,8 +568,8 @@ function createApplyRetrievalRecord({ kvGet, kvSet, kvDelete }) {
       await Promise.all(
         chunk.map(([k, v]) =>
           v === null
-            ? kvDelete("mem:graph:retrieval-data", k)
-            : kvSet("mem:graph:retrieval-data", k, v)
+            ? kvDelete(scopeFor(k), k)
+            : kvSet(scopeFor(k), k, v)
         )
       );
     }
@@ -782,7 +813,7 @@ async function createGraphKvEngine(workerLabel = "graph-linker-v4", options = {}
       : null;
 
   const resolveScope = (scope) =>
-    generationId !== null && GRAPH_SCOPES.has(scope)
+    generationId !== null && isGraphScope(scope)
       ? `${scope}:generation:${generationId}`
       : scope;
 
@@ -2664,55 +2695,72 @@ async function runRestore(args) {
 }
 
 /**
- * Reclaims leaked mem:graph:retrieval-data tombstones, empty posting roots, and orphaned
- * canonical lookup keys (node-degree, name-index, edge-key) without calling state::list_keys
- * on mem:graph:retrieval-data (which exceeds the 64 MiB iii transport frame limit).
+ * Resolves the state_store.db binary file paths for mem:graph:retrieval-data
+ * (single .bin under schema <= 2, or up to 64 :shard:00..3f .bin files under schema 3).
  */
-function resolveRetrievalDataBinPath(options = {}) {
+function resolveRetrievalDataBinPaths(control, options = {}) {
   if (options.retrievalDataFilePath) {
     return fs.existsSync(options.retrievalDataFilePath)
-      ? options.retrievalDataFilePath
-      : null;
+      ? [options.retrievalDataFilePath]
+      : [];
   }
-  if (!options.scanStateStoreFile) return null;
+  if (Array.isArray(options.retrievalDataFilePaths)) {
+    return options.retrievalDataFilePaths.filter(
+      (filePath) => typeof filePath === "string" && filePath.length > 0 && fs.existsSync(filePath)
+    );
+  }
+  if (!options.scanStateStoreFile) return [];
 
-  const candidates = [
+  const candidateDirs = [
     process.env.AGENTMEMORY_DATA_DIR
-      ? path.join(
-          process.env.AGENTMEMORY_DATA_DIR,
-          "state_store.db",
-          "mem%3Agraph%3Aretrieval-data.bin"
-        )
+      ? path.join(process.env.AGENTMEMORY_DATA_DIR, "state_store.db")
       : null,
-    path.join(
-      os.homedir(),
-      "Library",
-      "Application Support",
-      "agentmemory",
-      "state_store.db",
-      "mem%3Agraph%3Aretrieval-data.bin"
-    ),
-    path.join(
-      os.homedir(),
-      ".agentmemory",
-      "state_store.db",
-      "mem%3Agraph%3Aretrieval-data.bin"
-    )
+    path.join(os.homedir(), "Library", "Application Support", "agentmemory", "state_store.db"),
+    path.join(os.homedir(), ".agentmemory", "state_store.db")
   ].filter(Boolean);
 
-  for (const candidate of candidates) {
-    if (fs.existsSync(candidate)) return candidate;
+  const dbDir = candidateDirs.find((dir) => {
+    try {
+      return fs.existsSync(dir) && fs.statSync(dir).isDirectory();
+    } catch {
+      return false;
+    }
+  });
+  if (!dbDir) return [];
+
+  const genSuffix = options.generationId
+    ? `%3Ageneration%3A${encodeURIComponent(options.generationId)}`
+    : "";
+
+  if (control?.schema === 3) {
+    const paths = [];
+    for (let i = 0; i < RETRIEVAL_DATA_SHARD_COUNT; i++) {
+      const hex = i.toString(16).padStart(2, "0");
+      const filePath = path.join(
+        dbDir,
+        `mem%3Agraph%3Aretrieval-data%3Ashard%3A${hex}${genSuffix}.bin`
+      );
+      if (fs.existsSync(filePath)) paths.push(filePath);
+    }
+    return paths;
   }
-  return null;
+
+  const legacyPath = path.join(dbDir, `mem%3Agraph%3Aretrieval-data${genSuffix}.bin`);
+  return fs.existsSync(legacyPath) ? [legacyPath] : [];
+}
+
+function resolveRetrievalDataBinPath(options = {}) {
+  const paths = resolveRetrievalDataBinPaths(null, options);
+  return paths[0] || null;
 }
 
 /**
- * Reclaims leaked mem:graph:retrieval-data tombstones, empty posting roots, and orphaned
- * canonical lookup keys (node-degree, name-index, edge-key) without calling state::list_keys
- * on mem:graph:retrieval-data (which exceeds the 64 MiB iii transport frame limit).
+ * Reclaims leaked mem:graph:retrieval-data (or 64-shard schema 3) tombstones,
+ * empty posting roots, and orphaned canonical lookup keys (node-degree, name-index,
+ * edge-key) without calling state::list_keys on retrieval-data (which exceeds the 64 MiB iii transport frame limit).
  *
- * Optionally accepts scanStateStoreFile: true (or retrievalDataFilePath) to read-only discover
- * historical tombstone/empty-root candidate keys from mem%3Agraph%3Aretrieval-data.bin,
+ * Optionally accepts scanStateStoreFile: true (or retrievalDataFilePath / retrievalDataFilePaths)
+ * to read-only discover historical tombstone/empty-root candidate keys from .bin snapshots,
  * while ALWAYS re-verifying every candidate live via engine.kvGet before deletion.
  */
 async function reclaimDeadRetrievalAndOrphanKeys(engine, options = {}) {
@@ -2725,11 +2773,14 @@ async function reclaimDeadRetrievalAndOrphanKeys(engine, options = {}) {
     return {
       status: "skipped_no_control",
       dryRun,
+      indexSchema: control?.schema ?? null,
       storeFileScanned: false,
+      shardFilesScanned: 0,
       totalKeysDeleted: 0
     };
   }
   const buildId = control.buildId;
+  const scopeFor = (k) => retrievalDataScope(control, k);
 
   const [allNodesRaw, allEdgesRaw] = await Promise.all([
     engine.kvList("mem:graph:nodes"),
@@ -2817,39 +2868,42 @@ async function reclaimDeadRetrievalAndOrphanKeys(engine, options = {}) {
   );
 
   let storeFileScanned = false;
-  const binPath = resolveRetrievalDataBinPath(options);
-  if (binPath) {
+  let shardFilesScanned = 0;
+  const binPaths = resolveRetrievalDataBinPaths(control, {
+    ...options,
+    generationId: engine.generationId ?? null
+  });
+  const nodeRecPrefix = `${buildId}:record:node:`;
+  const edgeRecPrefix = `${buildId}:record:edge:`;
+  const rootRecPrefix = `${buildId}:root:`;
+  for (const binPath of binPaths) {
     try {
       const buf = fs.readFileSync(binPath);
       const lastBrace = buf.lastIndexOf(0x7d);
-      if (lastBrace >= 0) {
-        const parsed = JSON.parse(buf.subarray(0, lastBrace + 1).toString("utf8"));
-        if (parsed && typeof parsed === "object") {
-          storeFileScanned = true;
-          const nodeRecPrefix = `${buildId}:record:node:`;
-          const edgeRecPrefix = `${buildId}:record:edge:`;
-          const rootRecPrefix = `${buildId}:root:`;
-          for (const [k, v] of Object.entries(parsed)) {
-            if (!v || typeof v !== "object") continue;
-            if (v.row === null && Array.isArray(v.postings) && v.postings.length === 0) {
-              if (k.startsWith(nodeRecPrefix)) {
-                candidateTombstoneNodeKeys.add(k);
-              } else if (k.startsWith(edgeRecPrefix) || k.startsWith(`${buildId}:record:`)) {
-                candidateTombstoneEdgeKeys.add(k);
-              }
-            } else if (
-              k.startsWith(rootRecPrefix) &&
-              !inventoryRootKeys.has(k) &&
-              v.count === 0 &&
-              v.head === null
-            ) {
-              candidateEmptyRootKeys.add(k);
-            }
+      if (lastBrace < 0) continue;
+      const parsed = JSON.parse(buf.subarray(0, lastBrace + 1).toString("utf8"));
+      if (!parsed || typeof parsed !== "object") continue;
+      storeFileScanned = true;
+      shardFilesScanned += 1;
+      for (const [k, v] of Object.entries(parsed)) {
+        if (!v || typeof v !== "object") continue;
+        if (v.row === null && Array.isArray(v.postings) && v.postings.length === 0) {
+          if (k.startsWith(nodeRecPrefix)) {
+            candidateTombstoneNodeKeys.add(k);
+          } else if (k.startsWith(edgeRecPrefix) || k.startsWith(`${buildId}:record:`)) {
+            candidateTombstoneEdgeKeys.add(k);
           }
+        } else if (
+          k.startsWith(rootRecPrefix) &&
+          !inventoryRootKeys.has(k) &&
+          v.count === 0 &&
+          v.head === null
+        ) {
+          candidateEmptyRootKeys.add(k);
         }
       }
     } catch {
-      storeFileScanned = false;
+      // Skip unreadable or partial .bin file without invalidating scanned shards
     }
   }
 
@@ -2869,7 +2923,7 @@ async function reclaimDeadRetrievalAndOrphanKeys(engine, options = {}) {
   let emptyRootsFound = 0;
 
   await probeInChunks(Array.from(candidateTombstoneNodeKeys), async (rKey) => {
-    const val = await engine.kvGet("mem:graph:retrieval-data", rKey).catch(() => null);
+    const val = await engine.kvGet(scopeFor(rKey), rKey).catch(() => null);
     if (val && val.row === null && Array.isArray(val.postings) && val.postings.length === 0) {
       tombstoneNodesFound += 1;
       keysToDeleteRetrieval.push(rKey);
@@ -2877,7 +2931,7 @@ async function reclaimDeadRetrievalAndOrphanKeys(engine, options = {}) {
   });
 
   await probeInChunks(Array.from(candidateTombstoneEdgeKeys), async (rKey) => {
-    const val = await engine.kvGet("mem:graph:retrieval-data", rKey).catch(() => null);
+    const val = await engine.kvGet(scopeFor(rKey), rKey).catch(() => null);
     if (val && val.row === null && Array.isArray(val.postings) && val.postings.length === 0) {
       tombstoneEdgesFound += 1;
       keysToDeleteRetrieval.push(rKey);
@@ -2886,7 +2940,7 @@ async function reclaimDeadRetrievalAndOrphanKeys(engine, options = {}) {
 
   await probeInChunks(Array.from(candidateEmptyRootKeys), async (rId) => {
     if (inventoryRootKeys.has(rId)) return;
-    const val = await engine.kvGet("mem:graph:retrieval-data", rId).catch(() => null);
+    const val = await engine.kvGet(scopeFor(rId), rId).catch(() => null);
     if (val && val.count === 0 && val.head === null) {
       emptyRootsFound += 1;
       keysToDeleteRetrieval.push(rId);
@@ -2914,7 +2968,7 @@ async function reclaimDeadRetrievalAndOrphanKeys(engine, options = {}) {
   if (!dryRun) {
     await probeInChunks(
       keysToDeleteRetrieval,
-      (k) => engine.kvDelete("mem:graph:retrieval-data", k).catch(() => {}),
+      (k) => engine.kvDelete(scopeFor(k), k).catch(() => {}),
       24
     );
     await probeInChunks(
@@ -2942,7 +2996,9 @@ async function reclaimDeadRetrievalAndOrphanKeys(engine, options = {}) {
   return {
     status: dryRun ? "dry_run" : "reclaimed",
     dryRun,
+    indexSchema: control.schema ?? 2,
     storeFileScanned,
+    shardFilesScanned,
     buildId,
     deadNodesScanned: deadNodesById.size,
     deadEdgesScanned: deadEdgesById.size,
@@ -4655,7 +4711,7 @@ function evaluateVerifyInvariants(metrics, strict = false) {
 }
 
 /**
- * Non-destructive v4.3 verification gate (--verify-json [--strict]).
+ * Non-destructive v4.4 verification gate (--verify-json [--strict]).
  */
 async function runVerifyJson(deps = {}, options = {}) {
   const secret = deps.secret ?? getSecret();
@@ -4669,7 +4725,7 @@ async function runVerifyJson(deps = {}, options = {}) {
   const engine = deps.engine || (await createGraphKvEngine("graph-linker-verify"));
 
   try {
-    const [graphState, indexData, statsData, audit] = await Promise.all([
+    const [graphState, indexData, statsData, audit, control] = await Promise.all([
       queryGraph(secret, 500, { baseUrl, fetchImpl }),
       fetchImpl(`${baseUrl}/agentmemory/graph/index`, {
         method: "GET",
@@ -4683,7 +4739,10 @@ async function runVerifyJson(deps = {}, options = {}) {
       })
         .then((res) => (res.ok ? res.json() : null))
         .catch(() => null),
-      performGraphAudit(engine, { days })
+      performGraphAudit(engine, { days }),
+      typeof engine?.kvGet === "function"
+        ? engine.kvGet("mem:graph:retrieval-control", "current").catch(() => null)
+        : Promise.resolve(null)
     ]);
 
     let globalDeg0Count = 0;
@@ -4750,6 +4809,9 @@ async function runVerifyJson(deps = {}, options = {}) {
         coverage,
         indexState: indexData?.state || indexData?.control?.status || "unknown",
         indexReady: Boolean(indexData?.ready),
+        indexSchema: control?.schema ?? null,
+        singleScopeBytes:
+          typeof indexData?.singleScopeBytes === "number" ? indexData.singleScopeBytes : null,
         viewNodes: graphState.nodes.length,
         viewEdges: graphState.edges.length,
         totalStoreNodes:
@@ -4936,7 +4998,15 @@ async function main() {
     }
 
     if (mode === "--status") {
-      const { data, nodes, edges, unlinked, degrees } = await queryGraph(secret);
+      const [{ data, nodes, edges, unlinked, degrees }, indexData] = await Promise.all([
+        queryGraph(secret),
+        fetch(`${BASE_URL}/agentmemory/graph/index`, {
+          method: "GET",
+          headers: { Authorization: `Bearer ${secret}` }
+        })
+          .then((res) => (res.ok ? res.json() : null))
+          .catch(() => null)
+      ]);
       const edgeTypes = {};
       for (const e of edges) edgeTypes[e.type] = (edgeTypes[e.type] || 0) + 1;
       const degValues = Object.values(degrees);
@@ -4949,6 +5019,9 @@ async function main() {
         {
           version: VERSION,
           maintenanceLockActive: fs.existsSync(MAINTENANCE_LOCK_PATH),
+          indexState: indexData?.state ?? null,
+          singleScopeBytes:
+            typeof indexData?.singleScopeBytes === "number" ? indexData.singleScopeBytes : null,
           totalStoreNodes: data.totalNodes,
           totalStoreEdges: data.totalEdges,
           viewNodes: nodes.length,
@@ -5522,6 +5595,11 @@ export {
   rootKey,
   membershipKey,
   listScopeWithFallback,
+  RETRIEVAL_DATA_SHARD_COUNT,
+  isGraphScope,
+  retrievalDataShardScope,
+  retrievalDataScope,
+  resolveRetrievalDataBinPaths,
   createApplyRetrievalRecord,
   deleteNodeMembershipKeys,
   createGraphKvEngine,
