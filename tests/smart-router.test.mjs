@@ -227,10 +227,12 @@ test("buildLocalExtractiveFallback <observation> extracts clean files, skips /tm
   assert.doesNotMatch(xmlNoisyOnly, /<concept>agent-workflow<\/concept>/);
 });
 
-test("v4.3 computeCooldownMs handles 413, 404, 400 vs tool_use_failed, 429 PerDay, and Z Fold 3", () => {
+test("v4.4 computeCooldownMs handles 413, 404, 400 vs tool_use_failed, 429 PerDay, and excludes Z Fold 3", () => {
   const groqTarget = TARGETS.find((t) => t.model === "openai/gpt-oss-120b");
-  const zfoldTarget = TARGETS.find((t) => t.url.includes("127.0.0.1:8080"));
   const geminiTarget = TARGETS.find((t) => t.model === "gemini-4-hydrogen");
+
+  assert.equal(TARGETS.some((t) => /8080|z fold 3/i.test(`${t.name} ${t.url}`)), false);
+  assert.equal(TARGETS.some((t) => t.model === "qwen2.5-3b-instruct"), false);
 
   assert.equal(computeCooldownMs(groqTarget, 413, "request too large"), 0);
   assert.equal(computeCooldownMs(geminiTarget, 404, "model not found"), 30 * 60 * 1000);
@@ -238,11 +240,9 @@ test("v4.3 computeCooldownMs handles 413, 404, 400 vs tool_use_failed, 429 PerDa
   assert.equal(computeCooldownMs(geminiTarget, 400, "invalid argument"), 10 * 60 * 1000);
   assert.equal(computeCooldownMs(geminiTarget, 429, "Quota exceeded tokens per day"), 10 * 60 * 1000);
   assert.equal(computeCooldownMs(geminiTarget, 499, "unclosed_graph_xml"), 15 * 1000);
-  assert.equal(computeCooldownMs(zfoldTarget, 0, "fetch failed"), 5 * 60 * 1000);
   assert.equal(computeCooldownMs(geminiTarget, 503, "unavailable"), 45 * 1000);
 
   assert.equal(geminiTarget?.timeoutMs, 24000);
-  assert.equal(zfoldTarget?.timeoutMs, 3000);
   for (const groqModel of ["openai/gpt-oss-120b", "openai/gpt-oss-20b", "qwen/qwen3.8-27b"]) {
     assert.equal(TARGETS.find((t) => t.model === groqModel)?.maxChars, 8500);
   }

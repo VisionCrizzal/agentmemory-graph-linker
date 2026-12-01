@@ -156,29 +156,30 @@ Why AgentMemory grows in RAM/disk and drops frames on `@agentmemory/agentmemory@
 
 ---
 
-## 8. Task-Aware Smart AI Router Architecture (`smart-router.mjs` v4.3)
+## 8. Task-Aware Smart AI Router Architecture (`smart-router.mjs` v4.4)
 
-`router/smart-router.mjs` runs at `:3118` (loaded from `~/.agentmemory/.env`) with **14-Tier Task-Aware Model Tiering** via `selectTargetsForFormat(expectedFormat, targets)`:
+`router/smart-router.mjs` runs at `:3118` (loaded from `~/.agentmemory/.env`) with **12-Tier Task-Aware Model Tiering** via `selectTargetsForFormat(expectedFormat, targets)`:
 
 | Task Format | Tier Order | Primary Goal |
 | :--- | :--- | :--- |
-| **`observation` / `any`** (`FAST_MODEL_ORDER`) | `gemini-3.1-flash-lite-preview` -> `gemini-flash-lite-latest` -> `openai/gpt-oss-20b` -> `gemma-4-26b-a4b-it` -> `gemma-4-31b-it` -> `qwen/qwen3.8-27b` -> `gemini-flash-latest` -> `gemini-3.8-flash` -> `gemini-3-flash-preview` -> `gemini-4-hydrogen` -> `openai/gpt-oss-120b` -> Z Fold 3 USB/Wi-Fi (`qwen2.5-3b-instruct`) -> Local Extractive Fallback | Low latency, high quota for frequent per-tool `<observation>` calls (protects 20-RPD tiers) |
-| **`summary` / `entities` / `graph` / `temporal_graph`** (`ACCURACY_MODEL_ORDER`) | `gemini-4-hydrogen` -> `gemini-3-flash-preview` -> `gemini-3.8-flash` -> `gemini-flash-latest` -> `openai/gpt-oss-120b` -> `gemma-4-31b-it` -> `gemma-4-26b-a4b-it` -> `gemini-3.1-flash-lite-preview` -> `gemini-flash-lite-latest` -> `openai/gpt-oss-20b` -> `qwen/qwen3.8-27b` -> Z Fold 3 USB/Wi-Fi (`qwen2.5-3b-instruct`) -> Local Extractive Fallback | Higher reasoning accuracy for `<summary>` & graph/temporal extraction |
+| **`observation` / `any`** (`FAST_MODEL_ORDER`) | `gemini-3.1-flash-lite-preview` -> `gemini-flash-lite-latest` -> `openai/gpt-oss-20b` -> `gemma-4-26b-a4b-it` -> `gemma-4-31b-it` -> `qwen/qwen3.8-27b` -> `gemini-flash-latest` -> `gemini-3.8-flash` -> `gemini-3-flash-preview` -> `gemini-4-hydrogen` -> `openai/gpt-oss-120b` -> Local Extractive Fallback | Low latency, high quota for frequent per-tool `<observation>` calls (protects 20-RPD tiers) |
+| **`summary` / `entities` / `graph` / `temporal_graph`** (`ACCURACY_MODEL_ORDER`) | `gemini-4-hydrogen` -> `gemini-3-flash-preview` -> `gemini-3.8-flash` -> `gemini-flash-latest` -> `openai/gpt-oss-120b` -> `gemma-4-31b-it` -> `gemma-4-26b-a4b-it` -> `gemini-3.1-flash-lite-preview` -> `gemini-flash-lite-latest` -> `openai/gpt-oss-20b` -> `qwen/qwen3.8-27b` -> Local Extractive Fallback | Higher reasoning accuracy for `<summary>` & graph/temporal extraction |
 
-Additional v4.3 router hardening:
-- **Per-target prompt caps & timeouts**: Groq tiers (`openai/gpt-oss-120b`, `openai/gpt-oss-20b`, `qwen/qwen3.8-27b`) enforce `maxChars: 8500` via per-target `sanitizeForTarget(parsed, target.maxChars || 12000)` to prevent `413` payload rejections while keeping `12000` on Gemini tiers; tuned timeouts (`gemini-4-hydrogen`: `24000`, `gemini-3.1-flash-lite-preview`: `18000`, `gemini-flash-lite-latest`: `16000`, Z Fold 3: `3000`).
-- **Status-aware cooldowns (`computeCooldownMs`)**: `413 -> 0ms` (fail over immediately without poisoning other tiers), `404 -> 30m`, `400` (`tool_use_failed` `15s`, else `10m`), `429 PerDay -> 10m`, `499 -> 15s`, Z Fold 3 `-> 5m`.
+Additional v4.4 router hardening:
+- **Per-target prompt caps & timeouts**: Groq tiers (`openai/gpt-oss-120b`, `openai/gpt-oss-20b`, `qwen/qwen3.8-27b`) enforce `maxChars: 8500` via per-target `sanitizeForTarget(parsed, target.maxChars || 12000)` to prevent `413` payload rejections while keeping `12000` on Gemini tiers; tuned timeouts (`gemini-4-hydrogen`: `24000`, `gemini-3.1-flash-lite-preview`: `18000`, `gemini-flash-lite-latest`: `16000`).
+- **Status-aware cooldowns (`computeCooldownMs`)**: `413 -> 0ms` (fail over immediately without poisoning other tiers), `404 -> 30m`, `400` (`tool_use_failed` `15s`, else `10m`), `429 PerDay -> 10m`, `499 -> 15s`, default `45s`.
 - **`<temporal_graph>` & self-closing `<relationships/>` support**: `detectExpectedFormat` classifies `<temporal_graph>` / `Temporal Knowledge Extraction`; `inspectAndCleanResponse`, `buildLocalExtractiveFallback`, and maintenance lock freeze handle `<temporal_graph>...</temporal_graph>` and `<relationships/>`.
-- **Dual-path maintenance lock & `GET /` status JSON**: Checks both `MAINTENANCE_LOCK_PATH` and `~/.agentmemory/maintenance.lock`; reports `version: "4.3"`, `features`, `chains: { fast, accuracy }`, and `chain`.
+- **Dual-path maintenance lock & `GET /` status JSON**: Checks both `MAINTENANCE_LOCK_PATH` and `~/.agentmemory/maintenance.lock`; reports `version: "4.4"`, `features`, `chains: { fast, accuracy }`, and `chain`.
 
 ---
 
 ## 9. Changelog
 
-### v4.4 (2026-11-29) — `@agentmemory/agentmemory@0.9.34` 64-Shard Schema 3 & Schema 2 Compatibility
+### v4.4 (2026-11-29) — `@agentmemory/agentmemory@0.9.34` 64-Shard Schema 3, Schema 2 Compatibility & Smart Router v4.4
 - **64-Shard Graph Retrieval Index Routing (#1840)**: Added `RETRIEVAL_DATA_SHARD_COUNT = 64`, `isGraphScope`, `retrievalDataShardScope`, and `retrievalDataScope(control, key)` matching `@agentmemory/agentmemory@0.9.34` 1-to-1; routes `createApplyRetrievalRecord` and `createGraphKvEngine` (`resolveScope` generation suffixing) across `mem:graph:retrieval-data:shard:00..3f` under `schema: 3` while preserving full `schema: 2` (`mem:graph:retrieval-data`) backward compatibility.
 - **Multi-Shard `.bin` Reclamation (`--reclaim-dead`)**: Added `resolveRetrievalDataBinPaths(control, options)` to scan all existing shard `.bin` files (`mem%3Agraph%3Aretrieval-data%3Ashard%3A00..3f.bin`, with optional `:generation:<uuid>` suffix) or legacy `.bin`, live-verifying and deleting every tombstone/empty root against its exact shard (`indexSchema`, `shardFilesScanned`).
 - **Index Telemetry in `--verify-json` & `--status`**: Exposed `indexSchema` and `singleScopeBytes` in `--verify-json` `invariants`, and `indexState` and `singleScopeBytes` in `--status`; bumped `VERSION` and `PLANNER_VERSION` to `"4.4"`.
+- **Smart AI Router v4.4 (12-Tier)**: Removed the low-performance Z Fold 3 local LLM targets (`127.0.0.1:8080`, `192.168.1.231:8080`, `qwen2.5-3b-instruct`) and their `:8080` cooldown rule from `router/smart-router.mjs`, keeping the 11 cloud/Gemma LLM tiers plus Local Extractive Fallback.
 
 ### v4.3 (2026-11-24) — `@agentmemory/agentmemory@0.9.33` Compatibility, Zero-Tombstone Reclamation & Router v4.3
 - **Full `0.9.33` Dist Patch Suite (`applyDistContentPatches`)**: Added `parseTemporalGraphXml` XML decoding, `MAX_HEURISTIC_EDGES_PER_OBS = 4`, `mem::graph-extract` `obsIds.slice(-32)` audit cap, and dual-path `maintenance.lock` upgrades (checking both `AGENTMEMORY_DATA_DIR` and `~/.agentmemory`) in `mem::graph-extract` and `event::session::stopped`.

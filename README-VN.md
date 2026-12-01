@@ -30,9 +30,9 @@ Bộ công cụ **Hybrid Neuro-Symbolic Antigravity Skill (`agentmemory-graph-li
 4. **Gộp Thực Thể Ngữ Nghĩa & Đồ Thị Bi-Temporal (`--suggest-merges`, `--merge-plan`, `--suggest-links`, `--apply-temporal`)**:
    - `--suggest-merges` chấm điểm các cặp đồng nghĩa/alias tốn 0 token (`scoreSynonymPair`); `--merge-plan` thực thi gộp 5 tầng KV giới hạn `node.aliases <= 10` và `sourceObservationIds <= 24` dưới ngưỡng `MAX_POSTINGS=192`.
    - `--suggest-links` gom các node rời rạc / ít liên kết `related_to` kèm trích đoạn `mem:obs:*` và hub ứng viên; `--apply-temporal` ghi nhận quan hệ có hướng kèm siêu dữ liệu thời gian (`tvalid`, `tvalidEnd`, `isLatest`, `supersededBy`).
-5. **14-Tier Task-Aware Smart AI Router v4.3 (`router/smart-router.mjs`)**:
+5. **12-Tier Task-Aware Smart AI Router v4.4 (`router/smart-router.mjs`)**:
    - Tách luồng nhanh `<observation>` (`gemini-3.1-flash-lite-preview`, `gemini-flash-lite-latest`, `openai/gpt-oss-20b`, `gemma-4-26b-a4b-it`, ...) khỏi luồng chính xác `<summary>` / `<entities>` / `<temporal_graph>` (`gemini-4-hydrogen`, `gemini-3-flash-preview`, `gemini-3.8-flash`, `gemini-flash-latest`, `openai/gpt-oss-120b`, ...).
-   - Giới hạn `8.500` ký tự cho các tier Groq để chặn lỗi `413`, tinh chỉnh `computeCooldownMs` (`413 -> 0ms`, `404 -> 30m`, `400 tool_use_failed -> 15s`, Z Fold 3 -> `5m` cooldown / `3s` timeout), hỗ trợ `<temporal_graph>` + `<relationships/>`, và đọc `maintenance.lock` 2 đường dẫn.
+   - Giới hạn `8.500` ký tự cho các tier Groq để chặn lỗi `413`, tinh chỉnh `computeCooldownMs` (`413 -> 0ms`, `404 -> 30m`, `400 tool_use_failed -> 15s`, `429 PerDay / 400 -> 10m`, `499 -> 15s`, mặc định `45s`), hỗ trợ `<temporal_graph>` + `<relationships/>`, và đọc `maintenance.lock` 2 đường dẫn.
 6. **Tự Vá `0.9.33`/`0.9.34`, Tối Ưu RAM `iii-engine` & Đọc Log Lọc Nhiễu OTel (`--optimize-ram`, `--heal`, `--logs`)**:
    - `applyDistContentPatches` vá đủ 10 điểm trên `0.9.33`/`0.9.34` (`maxReads: 4096`, giải mã XML trong `parseAttrs` & `parseTemporalGraphXml`, `MAX_HEURISTIC_EDGES_PER_OBS = 4`, giới hạn `obsIds.slice(-32)` ở `mem::graph-extract` audit, và khóa 2 đường dẫn `maintenance.lock` ở `mem::graph-extract` & `event::session::stopped`).
    - `--logs` / `--heal` lọc nhiễu OTel ở `engine.log` và phát hiện `payload_too_large`, `404`, `413` từ Smart Router qua con trỏ `~/.agentmemory/.log-heal-cursor.json`.
@@ -56,7 +56,7 @@ agentmemory-graph-linker/
 │           ├── edge-compactor.mjs                 # Mô phỏng ngân sách đọc & nén cạnh trang/toàn cục an toàn
 │           └── semantic-planner.mjs               # Chấm điểm đồng nghĩa, gộp alias & liên kết bi-temporal (v4.4)
 ├── router/
-│   ├── smart-router.mjs                           # Task-Aware Smart AI Router v4.3 (đọc key từ ~/.agentmemory/.env)
+│   ├── smart-router.mjs                           # 12-Tier Task-Aware Smart AI Router v4.4 (đọc key từ ~/.agentmemory/.env)
 │   └── com.agentmemory.smartrouter.plist.example  # Mẫu LaunchAgent tự chạy ngầm trên macOS
 └── tests/
     ├── edge-compactor.test.mjs                    # Bộ test node:test cho mô phỏng ngân sách & nén cạnh
@@ -132,6 +132,7 @@ node "$SCRIPT" --verify-json --strict
 - **v4.4 (2026-11-29)**:
   - **Hỗ trợ 64-Shard Schema 3 cho `@agentmemory/agentmemory@0.9.34` (#1840)**: Bổ sung `RETRIEVAL_DATA_SHARD_COUNT = 64`, `isGraphScope`, `retrievalDataShardScope` và `retrievalDataScope(control, key)` để định tuyến `createApplyRetrievalRecord` và `createGraphKvEngine` (gắn hậu tố `:generation:<uuid>`) qua `mem:graph:retrieval-data:shard:00..3f` trên `schema: 3`, đồng thời giữ tương thích ngược hoàn toàn với `0.9.33` `schema: 2` (`mem:graph:retrieval-data`).
   - **Thu hồi đa shard `.bin` & Telemetry chỉ mục**: Thêm `resolveRetrievalDataBinPaths` cho `--reclaim-dead` để quét toàn bộ 64 file `.bin` shard (kèm hậu tố generation) và kiểm tra sống/xóa tombstone & root rỗng đúng shard (`indexSchema`, `shardFilesScanned`); bổ sung `indexSchema` + `singleScopeBytes` vào `--verify-json` và `indexState` + `singleScopeBytes` vào `--status`, nâng `VERSION` / `PLANNER_VERSION` lên `"4.4"`.
+  - **12-Tier Smart AI Router v4.4 (`router/smart-router.mjs`)**: Loại bỏ các target Z Fold 3 local hiệu suất thấp (`127.0.0.1:8080`, `192.168.1.231:8080`, `qwen2.5-3b-instruct`) cùng quy tắc cooldown `:8080`, giữ lại 11 tier LLM cloud/Gemma và Local Extractive Fallback.
 - **v4.3 (2026-11-24)**:
   - **Tương thích hoàn toàn `@agentmemory/agentmemory@0.9.33` & `iii 0.25.1`**: Mở rộng `applyDistContentPatches` đủ 10 bản vá (giải mã XML trong `parseTemporalGraphXml`, giảm `MAX_HEURISTIC_EDGES_PER_OBS = 4`, giới hạn `obsIds.slice(-32)` khi ghi `recordAudit` ở `mem::graph-extract`, và kiểm tra khóa 2 đường dẫn `AGENTMEMORY_DATA_DIR` + `~/.agentmemory` ở `mem::graph-extract` & `event::session::stopped`); thêm `listScopeWithFallback` tránh lỗi khung `64 MiB` (`payload_too_large`); và sửa xóa khóa tổ hợp `mem:graph:membership` ở `semantic-planner.mjs` / `graph-linker.mjs`.
   - **Xóa sạch Tombstone KV, Nén Toàn Cục & Xoay Vòng Thùng Rác Lạnh (`--reclaim-dead`, `--compact-edges --global`, `--graveyard-compact`)**: Dùng `kvDelete` thay vì ghi `{ row: null, postings: [] }` hoặc `{ head: null, count: 0 }` rỗng; thêm `--reclaim-dead` (kiểm tra sống lại từng key qua `kvGet` trước khi xóa); thêm `--global` cho `edge-compactor.mjs`; nén gzip các mục cũ trong `graveyard.jsonl` thành `.jsonl.gz` qua `--graveyard-compact`; hỗ trợ `--restore` cạnh (`kind: "edge"`) & `--from-archive`; và tách `pageTruncated` khỏi `budgetExhausted` trong `--verify-json --strict`.

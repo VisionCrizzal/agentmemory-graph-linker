@@ -5,7 +5,7 @@ import os from "node:os";
 import { fileURLToPath } from "node:url";
 
 /**
- * AgentMemory 14-Tier Task-Aware Fault-Tolerant Smart AI Router (v4.3)
+ * AgentMemory 12-Tier Task-Aware Fault-Tolerant Smart AI Router (v4.4)
  * - Task-aware model tiering (fast high-quota for <observation>, accuracy-first for <summary> & <entities> / <temporal_graph>)
  * - Includes Gemini 4 Hydrogen, Gemini 3 Flash Preview (reasoning_effort: low), Gemma 4 31B IT (14.4K RPD), and Groq 8,500-char prompt capping (413 prevention)
  * - Surrogate-safe UTF-16 prompt & fallback slicing (#1598)
@@ -333,24 +333,6 @@ const TARGETS = [
     model: "qwen/qwen3.8-27b",
     maxChars: 8500,
     timeoutMs: 12000
-  },
-  {
-    name: "Z Fold 3 (Local USB)",
-    url: "http://127.0.0.1:8080/v1/chat/completions",
-    headers: {
-      "Content-Type": "application/json"
-    },
-    model: "qwen2.5-3b-instruct",
-    timeoutMs: 3000
-  },
-  {
-    name: "Z Fold 3 (Local Wi-Fi)",
-    url: "http://192.168.1.231:8080/v1/chat/completions",
-    headers: {
-      "Content-Type": "application/json"
-    },
-    model: "qwen2.5-3b-instruct",
-    timeoutMs: 3000
   }
 ];
 
@@ -365,8 +347,7 @@ const FAST_MODEL_ORDER = [
   "gemini-3.8-flash",
   "gemini-3-flash-preview",
   "gemini-4-hydrogen",
-  "openai/gpt-oss-120b",
-  "qwen2.5-3b-instruct"
+  "openai/gpt-oss-120b"
 ];
 
 const ACCURACY_MODEL_ORDER = [
@@ -380,8 +361,7 @@ const ACCURACY_MODEL_ORDER = [
   "gemini-3.1-flash-lite-preview",
   "gemini-flash-lite-latest",
   "openai/gpt-oss-20b",
-  "qwen/qwen3.8-27b",
-  "qwen2.5-3b-instruct"
+  "qwen/qwen3.8-27b"
 ];
 
 /**
@@ -427,12 +407,6 @@ function computeCooldownMs(target, status, errText = "") {
     return 10 * 60 * 1000;
   }
   if (status === 499) return 15 * 1000;
-  if (
-    target?.url &&
-    (target.url.includes("127.0.0.1:8080") || target.url.includes("192.168.1.231:8080"))
-  ) {
-    return 5 * 60 * 1000;
-  }
   return 45 * 1000;
 }
 
@@ -1016,7 +990,7 @@ const server = http.createServer(async (req, res) => {
     res.end(
       JSON.stringify({
         status: "ok",
-        version: "4.3",
+        version: "4.4",
         features: [
           "task-aware-model-tiering (fast-observation vs accuracy-summary-graph)",
           "surrogate-safe-truncation (#1598)",
@@ -1187,7 +1161,7 @@ const isMain =
   Boolean(process.argv[1]) && path.resolve(process.argv[1]) === fileURLToPath(import.meta.url);
 if (isMain) {
   server.listen(PORT, "127.0.0.1", () => {
-    console.log(`Smart AI Router v4.3 listening on http://127.0.0.1:${PORT}`);
+    console.log(`Smart AI Router v4.4 listening on http://127.0.0.1:${PORT}`);
   });
 }
 
