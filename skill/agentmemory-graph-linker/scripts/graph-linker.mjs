@@ -1,6 +1,6 @@
 #!/usr/bin/env node
 /**
- * AgentMemory Knowledge Graph Linker, Beautifier, Cleaner, Deduplicator & Healer (v4.4)
+ * AgentMemory Knowledge Graph Linker, Beautifier, Cleaner, Deduplicator & Healer (v4.5)
  * Hybrid Neuro-Symbolic / Verification-First & Token-Efficient Graph Toolkit for Antigravity
  *
  * Usage:
@@ -52,7 +52,7 @@ import {
   runApplyAndCompactCycle
 } from "./semantic-planner.mjs";
 
-const VERSION = "4.4";
+const VERSION = "4.5";
 
 const USAGE_TEXT = `AgentMemory Graph Linker v${VERSION}
 Usage:
@@ -235,6 +235,13 @@ const GRAPH_SCOPES = new Set([
 
 const RETRIEVAL_DATA_SHARD_COUNT = 64;
 const RETRIEVAL_DATA_SHARD_SUFFIX = /^:shard:[0-9a-f]{2}$/;
+const INLINE_POSTING_IDS = 32;
+const INLINE_POSTING_BYTES = 4096;
+const SHORT_DIGEST_ALPHABET =
+  "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_";
+const KIND_TAGS = { node: "n", edge: "e", history: "h" };
+const isCompactSchema = (schema) => schema === 4 || schema === 5;
+const isDerivedPostingsSchema = (schema) => schema === 5;
 
 function isGraphScope(scope) {
   return (
@@ -259,6 +266,16 @@ function retrievalDataScope(control, key) {
       throw new Error(`Invalid graph retrieval data key for schema 3: ${key}`);
     }
     return retrievalDataShardScope(parseInt(suffix[0], 16) % RETRIEVAL_DATA_SHARD_COUNT);
+  }
+  if (isCompactSchema(control.schema)) {
+    const index =
+      typeof key === "string" && key.length > 0
+        ? SHORT_DIGEST_ALPHABET.indexOf(key.slice(-1))
+        : -1;
+    if (index < 0) {
+      throw new Error(`Invalid graph retrieval data key for schema ${control.schema}: ${key}`);
+    }
+    return retrievalDataShardScope(index % RETRIEVAL_DATA_SHARD_COUNT);
   }
   throw new Error(`Unsupported graph retrieval index schema: ${control.schema}`);
 }
@@ -406,30 +423,67 @@ const IMMUNE_ANCHOR_NAMES = new Set(
  */
 const MAX_PROJECTION_BYTES = 16 * 1024;
 const MAX_POSTINGS = 192;
-const hash = (value) => createHash("sha256").update(JSON.stringify(value)).digest("hex");
+const hash = (value, schema = 2) => {
+  const digest = createHash("sha256").update(JSON.stringify(value));
+  return isCompactSchema(schema)
+    ? digest.digest("base64url").slice(0, 22)
+    : digest.digest("hex");
+};
 const bytes = (value) => Buffer.byteLength(JSON.stringify(value) ?? "", "utf8");
 const validId = (value) =>
   typeof value === "string" && value.length > 0 && Buffer.byteLength(value, "utf8") <= 1024;
 const normalizeGraphIndexText = (value) => String(value ?? "").normalize("NFKC").toLowerCase();
 const graphEdgeLookupKey = (edge) =>
   JSON.stringify([edge.sourceNodeId, edge.targetNodeId, edge.type]);
-const token = (kind, value) =>
+const normalizeControlFormat = (buildOrControl, schemaOverride) =>
+  buildOrControl && typeof buildOrControl === "object"
+    ? {
+        buildId: String(buildOrControl.buildId ?? ""),
+        schema: schemaOverride ?? buildOrControl.schema ?? 2
+      }
+    : {
+        buildId: String(buildOrControl ?? ""),
+        schema: schemaOverride ?? 2
+      };
+const keyPrefix = (buildOrControl, schemaOverride) => {
+  const fmt = normalizeControlFormat(buildOrControl, schemaOverride);
+  return isDerivedPostingsSchema(fmt.schema) ? hash(fmt.buildId, 5).slice(0, 10) : fmt.buildId;
+};
+const token = (kind, value, schema = 2) =>
   hash(
     `${kind}\0${
       kind === "name" || kind === "character" ? normalizeGraphIndexText(value) : value
-    }`
+    }`,
+    schema
   );
-const recordKey = (buildId, kind, id) => `${buildId}:record:${kind}:${hash(id)}`;
-const rootKey = (buildId, posting) => `${buildId}:root:${posting}`;
-const entryKey = (buildId, posting, id) => `${buildId}:entry:${posting}:${id}`;
+const recordKey = (buildOrControl, kind, id, schemaOverride) => {
+  const fmt = normalizeControlFormat(buildOrControl, schemaOverride);
+  return isDerivedPostingsSchema(fmt.schema)
+    ? `${keyPrefix(fmt)}:r${KIND_TAGS[kind]}:${hash(id, fmt.schema)}`
+    : `${fmt.buildId}:record:${kind}:${hash(id, fmt.schema)}`;
+};
+const rootKey = (buildOrControl, posting, schemaOverride) => {
+  const fmt = normalizeControlFormat(buildOrControl, schemaOverride);
+  return isDerivedPostingsSchema(fmt.schema)
+    ? `${keyPrefix(fmt)}:o:${posting}`
+    : `${fmt.buildId}:root:${posting}`;
+};
+const entryKey = (buildOrControl, posting, id, schemaOverride) => {
+  const fmt = normalizeControlFormat(buildOrControl, schemaOverride);
+  return isDerivedPostingsSchema(fmt.schema)
+    ? `${keyPrefix(fmt)}:e:${posting}:${id}`
+    : `${fmt.buildId}:entry:${posting}:${id}`;
+};
 const countKey = (kind) =>
   kind === "node" ? "nodes" : kind === "edge" ? "edges" : "historyEdges";
 const membershipKey = (scope, key) => JSON.stringify([scope, key]);
-const INVENTORY_POSTINGS = new Set([
-  token("nodes", ""),
-  token("edges", ""),
-  token("historyEdges", "")
-]);
+const getInventoryPostings = (schema = 2) =>
+  new Set([
+    token("nodes", "", schema),
+    token("edges", "", schema),
+    token("historyEdges", "", schema)
+  ]);
+const INVENTORY_POSTINGS = getInventoryPostings(2);
 
 async function listScopeWithFallback({ rawList, rawListKeys, rawGet, chunkSize = 24 }) {
   try {
@@ -460,63 +514,98 @@ async function listScopeWithFallback({ rawList, rawListKeys, rawGet, chunkSize =
 function createApplyRetrievalRecord({ kvGet, kvSet, kvDelete }) {
   /**
    * Plans and applies an atomic create / update / delete in mem:graph:retrieval-data
-   * (or its 64 sharded scopes under schema 3) and mem:graph:retrieval-control.
-   * - input === null => deletes the record, unlinks all postings, and deletes empty non-inventory roots
+   * (or its 64 sharded scopes under schema 3/4/5) and mem:graph:retrieval-control.
+   * - Supports schema 2 (single scope), schema 3 (64-shard hex), schema 4 (compact inline),
+   *   and schema 5 (compact inline + derived postings without storing .postings on records)
+   * - input === null => deletes the record, unlinks all postings, and deletes empty roots
    * - input === object => upserts the record and diffs oldPostings vs newPostings
    */
   return async function applyRetrievalRecord(control, kind, id, input) {
+    const schema = control.schema ?? 2;
+    const compact = isCompactSchema(schema);
+    const invPostings = getInventoryPostings(schema);
     const scopeFor = (k) => retrievalDataScope(control, k);
     const writes = new Map();
     const read = async (key) =>
       writes.has(key) ? writes.get(key) : await kvGet(scopeFor(key), key);
     const put = (key, value) => writes.set(key, value);
 
-    const rKey = recordKey(control.buildId, kind, id);
+    const rKey = recordKey(control, kind, id);
     const before = await read(rKey);
     const after =
-      input === null || input === undefined ? null : projectRecord(kind, id, input);
-    const memberId = hash(id);
+      input === null || input === undefined ? null : projectRecord(kind, id, input, schema);
+    const stored = storedRecord(schema, after);
+    const memberId = hash(id, schema);
 
     const editPosting = async (posting, add) => {
-      const rId = rootKey(control.buildId, posting);
-      const iId = entryKey(control.buildId, posting, memberId);
+      const rId = rootKey(control, posting);
+      const iId = entryKey(control, posting, memberId);
       const root = (await read(rId)) ?? { head: null, count: 0 };
-      const saved = await read(iId);
+      const inline = Array.isArray(root.ids) ? root.ids : [];
+      const saveRoot = (head, count, ids) => {
+        if (compact) {
+          put(rId, count === 0 ? null : { head, count, ...(ids.length ? { ids } : {}) });
+          return;
+        }
+        if (count === 0 && head === null && !invPostings.has(posting)) {
+          put(rId, null);
+        } else {
+          put(rId, { head, count });
+        }
+      };
+
+      if (inline.includes(id)) {
+        if (!add) {
+          saveRoot(
+            root.head,
+            Math.max(0, (root.count || 0) - 1),
+            inline.filter((value) => value !== id)
+          );
+        }
+        return;
+      }
+
+      const saved = root.head === null && compact ? null : await read(iId);
 
       if (add) {
         if (saved) return;
+        if (
+          compact &&
+          root.head === null &&
+          inline.length < INLINE_POSTING_IDS &&
+          bytes([...inline, id]) <= INLINE_POSTING_BYTES
+        ) {
+          saveRoot(root.head, (root.count || 0) + 1, [...inline, id]);
+          return;
+        }
         if (root.head) {
-          const headId = entryKey(control.buildId, posting, root.head);
+          const headId = entryKey(control, posting, root.head);
           const head = await read(headId);
           if (head) put(headId, { ...head, previous: memberId });
         }
         put(iId, { id, previous: null, next: root.head });
-        put(rId, { head: memberId, count: (root.count || 0) + 1 });
+        saveRoot(memberId, (root.count || 0) + 1, inline);
       } else {
         if (!saved) return;
+        let nextHead = root.head;
         if (saved.previous) {
-          const previousId = entryKey(control.buildId, posting, saved.previous);
+          const previousId = entryKey(control, posting, saved.previous);
           const previous = await read(previousId);
           if (previous) put(previousId, { ...previous, next: saved.next });
         } else {
-          root.head = saved.next;
+          nextHead = saved.next;
         }
         if (saved.next) {
-          const nextId = entryKey(control.buildId, posting, saved.next);
+          const nextId = entryKey(control, posting, saved.next);
           const next = await read(nextId);
           if (next) put(nextId, { ...next, previous: saved.previous });
         }
         put(iId, null);
-        const nextCount = Math.max(0, (root.count || 0) - 1);
-        if (nextCount === 0 && root.head === null && !INVENTORY_POSTINGS.has(posting)) {
-          put(rId, null);
-        } else {
-          put(rId, { head: root.head, count: nextCount });
-        }
+        saveRoot(nextHead, Math.max(0, (root.count || 0) - 1), inline);
       }
     };
 
-    const oldPostings = new Set(before?.postings ?? []);
+    const oldPostings = new Set(storedPostings(schema, kind, before));
     const newPostings = new Set(after?.postings ?? []);
     for (const posting of oldPostings) {
       if (!newPostings.has(posting)) await editPosting(posting, false);
@@ -524,7 +613,7 @@ function createApplyRetrievalRecord({ kvGet, kvSet, kvDelete }) {
     for (const posting of newPostings) {
       if (!oldPostings.has(posting)) await editPosting(posting, true);
     }
-    put(rKey, after);
+    put(rKey, stored);
 
     const { pending: _, ...clean } = control;
     const next = {
@@ -592,7 +681,67 @@ async function deleteNodeMembershipKeys(engine, node) {
   ]);
 }
 
-function projectRecord(kind, id, input) {
+function postingsOf(schema, kind, row) {
+  if (!row) return { postings: [], truncated: false };
+  let truncated = false;
+  const postings = new Set([token(countKey(kind), "", schema)]);
+  if (kind === "node") {
+    const node = row;
+    for (const value of [node.name, ...(node.aliases ?? [])]) {
+      postings.add(token("name", value, schema));
+    }
+    const searchable = [
+      node.name,
+      ...(node.aliases ?? []),
+      ...Object.values(node.properties || {}).filter((v) => typeof v === "string")
+    ];
+    const characters = new Set(
+      searchable.flatMap((value) => Array.from(normalizeGraphIndexText(value)))
+    );
+    for (const character of characters) {
+      if (postings.size >= MAX_POSTINGS - (row.sourceObservationIds?.length || 0)) {
+        truncated = true;
+        break;
+      }
+      postings.add(token("character", character, schema));
+    }
+    for (const observationId of row.sourceObservationIds || []) {
+      postings.add(token("observation", observationId, schema));
+    }
+  } else {
+    const edge = row;
+    for (const nodeId of [edge.sourceNodeId, edge.targetNodeId]) {
+      postings.add(token(kind === "history" ? "history" : "adjacency", nodeId, schema));
+    }
+    if (kind === "edge") {
+      if (edge.isLatest !== false) {
+        postings.add(token("edgeKey", graphEdgeLookupKey(edge), schema));
+      }
+      for (const observationId of row.sourceObservationIds || []) {
+        postings.add(token("edgeObservation", observationId, schema));
+      }
+    }
+  }
+  return { postings: [...postings], truncated };
+}
+
+function storedRecord(schema, projection) {
+  if (!projection) return null;
+  const { row, postings, incomplete } = projection;
+  return isDerivedPostingsSchema(schema)
+    ? { row, incomplete }
+    : { row, postings, incomplete };
+}
+
+function storedPostings(schema, kind, record) {
+  if (!record) return [];
+  if (isDerivedPostingsSchema(schema)) {
+    return record.row ? postingsOf(schema, kind, record.row).postings : [];
+  }
+  return Array.isArray(record.postings) ? record.postings : [];
+}
+
+function projectRecord(kind, id, input, schema = 2) {
   if (input === null || input === undefined) return null;
   const source = input;
   if (
@@ -740,50 +889,12 @@ function projectRecord(kind, id, input) {
     }
   }
 
-  const postings = new Set([token(countKey(kind), "")]);
-  if (kind === "node") {
-    const node = row;
-    for (const value of [node.name, ...(node.aliases ?? [])]) {
-      postings.add(token("name", value));
-    }
-    const searchable = [
-      node.name,
-      ...(node.aliases ?? []),
-      ...Object.values(node.properties).filter((v) => typeof v === "string")
-    ];
-    const characters = new Set(
-      searchable.flatMap((value) => Array.from(normalizeGraphIndexText(value)))
-    );
-    for (const character of characters) {
-      if (postings.size >= MAX_POSTINGS - row.sourceObservationIds.length) {
-        incomplete = true;
-        break;
-      }
-      postings.add(token("character", character));
-    }
-    for (const observationId of row.sourceObservationIds) {
-      postings.add(token("observation", observationId));
-    }
-  } else {
-    const edge = row;
-    for (const nodeId of [edge.sourceNodeId, edge.targetNodeId]) {
-      postings.add(token(kind === "history" ? "history" : "adjacency", nodeId));
-    }
-    if (kind === "edge") {
-      if (edge.isLatest !== false) {
-        postings.add(token("edgeKey", graphEdgeLookupKey(edge)));
-      }
-      for (const observationId of row.sourceObservationIds) {
-        postings.add(token("edgeObservation", observationId));
-      }
-    }
-  }
-
-  if (incomplete) row.indexIncomplete = true;
+  const { postings, truncated } = postingsOf(schema, kind, row);
+  if (incomplete || truncated) row.indexIncomplete = true;
   return {
     row,
-    postings: [...postings],
-    incomplete
+    postings,
+    incomplete: incomplete || truncated
   };
 }
 
@@ -2696,7 +2807,7 @@ async function runRestore(args) {
 
 /**
  * Resolves the state_store.db binary file paths for mem:graph:retrieval-data
- * (single .bin under schema <= 2, or up to 64 :shard:00..3f .bin files under schema 3).
+ * (single .bin under schema <= 2, or up to 64 :shard:00..3f .bin files under schema 3/4/5).
  */
 function resolveRetrievalDataBinPaths(control, options = {}) {
   if (options.retrievalDataFilePath) {
@@ -2732,7 +2843,7 @@ function resolveRetrievalDataBinPaths(control, options = {}) {
     ? `%3Ageneration%3A${encodeURIComponent(options.generationId)}`
     : "";
 
-  if (control?.schema === 3) {
+  if ((control?.schema ?? 2) >= 3) {
     const paths = [];
     for (let i = 0; i < RETRIEVAL_DATA_SHARD_COUNT; i++) {
       const hex = i.toString(16).padStart(2, "0");
@@ -2755,7 +2866,7 @@ function resolveRetrievalDataBinPath(options = {}) {
 }
 
 /**
- * Reclaims leaked mem:graph:retrieval-data (or 64-shard schema 3) tombstones,
+ * Reclaims leaked mem:graph:retrieval-data (or 64-shard schema 3/4/5) tombstones,
  * empty posting roots, and orphaned canonical lookup keys (node-degree, name-index,
  * edge-key) without calling state::list_keys on retrieval-data (which exceeds the 64 MiB iii transport frame limit).
  *
@@ -2780,6 +2891,9 @@ async function reclaimDeadRetrievalAndOrphanKeys(engine, options = {}) {
     };
   }
   const buildId = control.buildId;
+  const schema = control.schema ?? 2;
+  const derivedPostings = isDerivedPostingsSchema(schema);
+  const invPostings = getInventoryPostings(schema);
   const scopeFor = (k) => retrievalDataScope(control, k);
 
   const [allNodesRaw, allEdgesRaw] = await Promise.all([
@@ -2827,45 +2941,65 @@ async function reclaimDeadRetrievalAndOrphanKeys(engine, options = {}) {
 
   const candidatePostings = new Set();
   for (const n of deadNodesById.values()) {
-    candidatePostings.add(token("adjacency", n.id));
-    candidatePostings.add(token("history", n.id));
+    candidatePostings.add(token("adjacency", n.id, schema));
+    candidatePostings.add(token("history", n.id, schema));
     const names = [n.name, ...(Array.isArray(n.aliases) ? n.aliases : [])].filter(
       (v) => typeof v === "string" && v.length > 0
     );
     for (const val of names) {
-      candidatePostings.add(token("name", val));
+      candidatePostings.add(token("name", val, schema));
       for (const ch of Array.from(normalizeGraphIndexText(val))) {
-        candidatePostings.add(token("character", ch));
+        candidatePostings.add(token("character", ch, schema));
       }
     }
     for (const oid of Array.isArray(n.sourceObservationIds) ? n.sourceObservationIds : []) {
-      if (typeof oid === "string" && oid) candidatePostings.add(token("observation", oid));
+      if (typeof oid === "string" && oid) candidatePostings.add(token("observation", oid, schema));
     }
   }
   for (const e of deadEdgesById.values()) {
-    if (e.sourceNodeId) candidatePostings.add(token("adjacency", e.sourceNodeId));
-    if (e.targetNodeId) candidatePostings.add(token("adjacency", e.targetNodeId));
+    if (e.sourceNodeId) candidatePostings.add(token("adjacency", e.sourceNodeId, schema));
+    if (e.targetNodeId) candidatePostings.add(token("adjacency", e.targetNodeId, schema));
     if (e.sourceNodeId && e.targetNodeId && e.type) {
-      candidatePostings.add(token("edgeKey", graphEdgeLookupKey(e)));
+      candidatePostings.add(token("edgeKey", graphEdgeLookupKey(e), schema));
     }
     for (const oid of Array.isArray(e.sourceObservationIds) ? e.sourceObservationIds : []) {
-      if (typeof oid === "string" && oid) candidatePostings.add(token("edgeObservation", oid));
+      if (typeof oid === "string" && oid) {
+        candidatePostings.add(token("edgeObservation", oid, schema));
+      }
     }
   }
-  for (const inv of INVENTORY_POSTINGS) candidatePostings.delete(inv);
+  for (const inv of invPostings) candidatePostings.delete(inv);
 
   const inventoryRootKeys = new Set(
-    Array.from(INVENTORY_POSTINGS).map((posting) => rootKey(buildId, posting))
+    Array.from(invPostings).map((posting) => rootKey(control, posting))
   );
   const candidateTombstoneNodeKeys = new Set(
-    Array.from(deadNodesById.keys()).map((nid) => recordKey(buildId, "node", nid))
+    Array.from(deadNodesById.keys()).map((nid) => recordKey(control, "node", nid))
   );
   const candidateTombstoneEdgeKeys = new Set(
-    Array.from(deadEdgesById.keys()).map((eid) => recordKey(buildId, "edge", eid))
+    Array.from(deadEdgesById.keys()).map((eid) => recordKey(control, "edge", eid))
   );
   const candidateEmptyRootKeys = new Set(
-    Array.from(candidatePostings).map((posting) => rootKey(buildId, posting))
+    Array.from(candidatePostings).map((posting) => rootKey(control, posting))
   );
+
+  const isTombstoneRecord = (val) =>
+    Boolean(
+      val &&
+        typeof val === "object" &&
+        val.row === null &&
+        (derivedPostings
+          ? val.postings === undefined
+          : Array.isArray(val.postings) && val.postings.length === 0)
+    );
+  const isEmptyRoot = (val) =>
+    Boolean(
+      val &&
+        typeof val === "object" &&
+        val.count === 0 &&
+        val.head === null &&
+        (!Array.isArray(val.ids) || val.ids.length === 0)
+    );
 
   let storeFileScanned = false;
   let shardFilesScanned = 0;
@@ -2873,9 +3007,11 @@ async function reclaimDeadRetrievalAndOrphanKeys(engine, options = {}) {
     ...options,
     generationId: engine.generationId ?? null
   });
-  const nodeRecPrefix = `${buildId}:record:node:`;
-  const edgeRecPrefix = `${buildId}:record:edge:`;
-  const rootRecPrefix = `${buildId}:root:`;
+  const prefix = keyPrefix(control);
+  const nodeRecPrefix = derivedPostings ? `${prefix}:rn:` : `${buildId}:record:node:`;
+  const edgeRecPrefix = derivedPostings ? `${prefix}:re:` : `${buildId}:record:edge:`;
+  const anyRecPrefix = derivedPostings ? `${prefix}:rh:` : `${buildId}:record:`;
+  const rootRecPrefix = derivedPostings ? `${prefix}:o:` : `${buildId}:root:`;
   for (const binPath of binPaths) {
     try {
       const buf = fs.readFileSync(binPath);
@@ -2887,18 +3023,13 @@ async function reclaimDeadRetrievalAndOrphanKeys(engine, options = {}) {
       shardFilesScanned += 1;
       for (const [k, v] of Object.entries(parsed)) {
         if (!v || typeof v !== "object") continue;
-        if (v.row === null && Array.isArray(v.postings) && v.postings.length === 0) {
+        if (isTombstoneRecord(v)) {
           if (k.startsWith(nodeRecPrefix)) {
             candidateTombstoneNodeKeys.add(k);
-          } else if (k.startsWith(edgeRecPrefix) || k.startsWith(`${buildId}:record:`)) {
+          } else if (k.startsWith(edgeRecPrefix) || k.startsWith(anyRecPrefix)) {
             candidateTombstoneEdgeKeys.add(k);
           }
-        } else if (
-          k.startsWith(rootRecPrefix) &&
-          !inventoryRootKeys.has(k) &&
-          v.count === 0 &&
-          v.head === null
-        ) {
+        } else if (k.startsWith(rootRecPrefix) && !inventoryRootKeys.has(k) && isEmptyRoot(v)) {
           candidateEmptyRootKeys.add(k);
         }
       }
@@ -2924,7 +3055,7 @@ async function reclaimDeadRetrievalAndOrphanKeys(engine, options = {}) {
 
   await probeInChunks(Array.from(candidateTombstoneNodeKeys), async (rKey) => {
     const val = await engine.kvGet(scopeFor(rKey), rKey).catch(() => null);
-    if (val && val.row === null && Array.isArray(val.postings) && val.postings.length === 0) {
+    if (isTombstoneRecord(val)) {
       tombstoneNodesFound += 1;
       keysToDeleteRetrieval.push(rKey);
     }
@@ -2932,7 +3063,7 @@ async function reclaimDeadRetrievalAndOrphanKeys(engine, options = {}) {
 
   await probeInChunks(Array.from(candidateTombstoneEdgeKeys), async (rKey) => {
     const val = await engine.kvGet(scopeFor(rKey), rKey).catch(() => null);
-    if (val && val.row === null && Array.isArray(val.postings) && val.postings.length === 0) {
+    if (isTombstoneRecord(val)) {
       tombstoneEdgesFound += 1;
       keysToDeleteRetrieval.push(rKey);
     }
@@ -2941,7 +3072,7 @@ async function reclaimDeadRetrievalAndOrphanKeys(engine, options = {}) {
   await probeInChunks(Array.from(candidateEmptyRootKeys), async (rId) => {
     if (inventoryRootKeys.has(rId)) return;
     const val = await engine.kvGet(scopeFor(rId), rId).catch(() => null);
-    if (val && val.count === 0 && val.head === null) {
+    if (isEmptyRoot(val)) {
       emptyRootsFound += 1;
       keysToDeleteRetrieval.push(rId);
     }
@@ -5589,10 +5720,21 @@ export {
   escapeXml,
   normalizeRelation,
   projectRecord,
+  postingsOf,
+  storedRecord,
+  storedPostings,
   INVENTORY_POSTINGS,
+  getInventoryPostings,
+  INLINE_POSTING_IDS,
+  INLINE_POSTING_BYTES,
+  SHORT_DIGEST_ALPHABET,
+  isCompactSchema,
+  isDerivedPostingsSchema,
+  keyPrefix,
   token,
   recordKey,
   rootKey,
+  entryKey,
   membershipKey,
   listScopeWithFallback,
   RETRIEVAL_DATA_SHARD_COUNT,

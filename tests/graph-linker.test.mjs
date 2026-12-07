@@ -11,14 +11,22 @@ import {
   VERSION,
   USAGE_TEXT,
   INVENTORY_POSTINGS,
+  getInventoryPostings,
+  INLINE_POSTING_IDS,
+  SHORT_DIGEST_ALPHABET,
   RETRIEVAL_DATA_SHARD_COUNT,
   isGraphScope,
   retrievalDataShardScope,
   retrievalDataScope,
   resolveRetrievalDataBinPaths,
+  keyPrefix,
   token,
   recordKey,
   rootKey,
+  entryKey,
+  projectRecord,
+  storedRecord,
+  storedPostings,
   normalizeSoftHyphens,
   normalizeUnicodeGraphKey,
   isTransientScratchNode,
@@ -159,8 +167,8 @@ test("classifyNodeDomain and determineSemanticRelation classify domains and rela
   );
 });
 
-test("evaluateVerifyInvariants and runVerifyJson enforce non-destructive v4.4 verification gates", async () => {
-  assert.equal(VERSION, "4.4");
+test("evaluateVerifyInvariants and runVerifyJson enforce non-destructive v4.5 verification gates", async () => {
+  assert.equal(VERSION, "4.5");
   // Backward-compatible fallback when budgetExhausted is omitted
   assert.equal(
     evaluateVerifyInvariants(
@@ -280,7 +288,7 @@ test("evaluateVerifyInvariants and runVerifyJson enforce non-destructive v4.4 ve
     );
 
     assert.equal(report.status, "verified");
-    assert.equal(report.version, "4.4");
+    assert.equal(report.version, "4.5");
     assert.equal(report.invariants.unlinkedCount, 0);
     assert.equal(report.invariants.globalDeg0Count, 0);
     assert.equal(report.invariants.incompleteRecords, 0);
@@ -317,7 +325,7 @@ test("evaluateVerifyInvariants and runVerifyJson enforce non-destructive v4.4 ve
   assert.equal(schema3Report.invariants.singleScopeBytes, 524288);
 });
 
-test("CLI --help prints v4.4 usage and unknown flags exit non-zero without touching live DB", async () => {
+test("CLI --help prints v4.5 usage and unknown flags exit non-zero without touching live DB", async () => {
   const isolatedDataDir = path.join(os.tmpdir(), `agm-isolated-${process.pid}`);
   const isolatedEnv = {
     ...process.env,
@@ -328,7 +336,7 @@ test("CLI --help prints v4.4 usage and unknown flags exit non-zero without touch
   const { stdout } = await execFileAsync(process.execPath, [GRAPH_LINKER_PATH, "--help"], {
     env: isolatedEnv
   });
-  assert.match(stdout, /AgentMemory Graph Linker v4\.4/);
+  assert.match(stdout, /AgentMemory Graph Linker v4\.5/);
   assert.match(stdout, /--verify-json/);
   assert.match(stdout, /--simulate-budget/);
   assert.match(stdout, /--compact-edges/);
@@ -352,7 +360,7 @@ test("CLI --help prints v4.4 usage and unknown flags exit non-zero without touch
     (err) => {
       assert.notEqual(err.code, 0);
       assert.match(err.stderr, /Unknown flag: --not-a-valid-flag/);
-      assert.match(err.stderr, /AgentMemory Graph Linker v4\.4/);
+      assert.match(err.stderr, /AgentMemory Graph Linker v4\.5/);
       return true;
     }
   );
@@ -803,11 +811,21 @@ test("v4.4 isGraphScope and retrievalDataScope handle 64-shard schema 3 and sche
   assert.equal(retrievalDataScope(s3, "b_s3:root:deadbeefff"), "mem:graph:retrieval-data:shard:3f");
   assert.equal(retrievalDataScope(s3, "b_s3:entry:p1:1234a5"), "mem:graph:retrieval-data:shard:25");
 
+  // Schema 4 & 5 compact routing via base64url last character modulo 64
+  for (const s of [4, 5]) {
+    assert.equal(retrievalDataScope({ schema: s }, "prefix:rn:AAAAAAAAAAAAAAAAAAAAAA"), "mem:graph:retrieval-data:shard:00");
+    assert.equal(retrievalDataScope({ schema: s }, "prefix:o:BBBBBBBBBBBBBBBBBBBBBA"), "mem:graph:retrieval-data:shard:00");
+    assert.equal(retrievalDataScope({ schema: s }, "prefix:e:post:CCCCCCCCCCCCCCCCCCCCC_"), "mem:graph:retrieval-data:shard:3f");
+    assert.equal(retrievalDataScope({ schema: s }, `prefix:rn:${"A".repeat(21)}${SHORT_DIGEST_ALPHABET[25]}`), "mem:graph:retrieval-data:shard:19");
+    assert.throws(() => retrievalDataScope({ schema: s }, "bad!"), new RegExp(`Invalid graph retrieval data key for schema ${s}`));
+    assert.throws(() => retrievalDataScope({ schema: s }, ""), new RegExp(`Invalid graph retrieval data key for schema ${s}`));
+  }
+
   // Invalid keys under schema 3 and unsupported schema numbers must throw
   assert.throws(() => retrievalDataScope(s3, "invalid-key-zz"), /Invalid graph retrieval data key for schema 3/);
   assert.throws(() => retrievalDataScope(s3, "x"), /Invalid graph retrieval data key for schema 3/);
   assert.throws(() => retrievalDataScope(s3, undefined), /Invalid graph retrieval data key for schema 3/);
-  assert.throws(() => retrievalDataScope({ schema: 4 }, "abcdef00"), /Unsupported graph retrieval index schema: 4/);
+  assert.throws(() => retrievalDataScope({ schema: 6 }, "abcdef00"), /Unsupported graph retrieval index schema: 6/);
   assert.throws(() => retrievalDataScope({ schema: 1 }, "abcdef00"), /Unsupported graph retrieval index schema: 1/);
 });
 
@@ -1050,6 +1068,306 @@ test("v4.4 reclaimDeadRetrievalAndOrphanKeys and resolveRetrievalDataBinPaths ha
     assert.equal(shardStores.get(scopeFor(invRootKey))?.has(invRootKey), true, "inventory root must never be deleted");
     assert.equal(nodeDegrees.has("gn_orphan_deg"), false);
     assert.equal(nameIndex.has("concept|OrphanName"), false);
+    assert.equal(edgeKeys.has("gn_live|gn_dead|uses"), false);
+  } finally {
+    if (prevDataDir === undefined) delete process.env.AGENTMEMORY_DATA_DIR;
+    else process.env.AGENTMEMORY_DATA_DIR = prevDataDir;
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test("v4.5 schema 5 compact keys, derived postings, and 64-shard routing", () => {
+  const ctrl5 = { buildId: "build_alpha_0935", schema: 5 };
+  const prefix = keyPrefix(ctrl5);
+  assert.match(prefix, /^[A-Za-z0-9_-]{10}$/);
+
+  const nodeRec = recordKey(ctrl5, "node", "gn_compact_1");
+  const edgeRec = recordKey(ctrl5, "edge", "ge_compact_1");
+  const histRec = recordKey(ctrl5, "history", "gh_compact_1");
+  assert.match(nodeRec, new RegExp(`^${prefix}:rn:[A-Za-z0-9_-]{22}$`));
+  assert.match(edgeRec, new RegExp(`^${prefix}:re:[A-Za-z0-9_-]{22}$`));
+  assert.match(histRec, new RegExp(`^${prefix}:rh:[A-Za-z0-9_-]{22}$`));
+
+  const nameTok5 = token("name", "CompactTest", 5);
+  assert.match(nameTok5, /^[A-Za-z0-9_-]{22}$/);
+  assert.match(rootKey(ctrl5, nameTok5), new RegExp(`^${prefix}:o:${nameTok5}$`));
+  assert.match(entryKey(ctrl5, nameTok5, "AAAAAAAAAAAAAAAAAAAAAA"), new RegExp(`^${prefix}:e:${nameTok5}:AAAAAAAAAAAAAAAAAAAAAA$`));
+
+  const inv5 = getInventoryPostings(5);
+  assert.equal(inv5.size, 3);
+  for (const p of inv5) {
+    assert.match(p, /^[A-Za-z0-9_-]{22}$/);
+    assert.equal(INVENTORY_POSTINGS.has(p), false);
+  }
+
+  const proj = projectRecord("node", "gn_compact_1", {
+    id: "gn_compact_1",
+    type: "concept",
+    name: "CompactTest",
+    properties: {},
+    sourceObservationIds: ["obs_1"],
+    createdAt: "2026-12-07T00:00:00Z"
+  }, 5);
+  const rec5 = storedRecord(5, proj);
+  assert.equal("postings" in rec5, false, "schema 5 records must omit stored .postings");
+  assert.equal(rec5.incomplete, false);
+  assert.deepEqual(storedPostings(5, "node", rec5), proj.postings);
+});
+
+test("v4.5 createApplyRetrievalRecord schema 5 uses inline postings, overflows >32 to linked list, and omits record.postings", async () => {
+  const shardStores = new Map();
+  const ctrlStore = new Map();
+  const controlSchema5 = {
+    buildId: "b_s5_inline",
+    schema: 5,
+    revision: 0,
+    nodes: 0,
+    edges: 0,
+    historyEdges: 0,
+    incompleteRecords: 0,
+    nodesByType: {},
+    edgesByType: {}
+  };
+
+  const apply = createApplyRetrievalRecord({
+    kvGet: async (bucket, key) => {
+      if (bucket === "mem:graph:retrieval-control") return ctrlStore.get(key) ?? null;
+      assert.equal(bucket, retrievalDataScope(controlSchema5, key));
+      return shardStores.get(bucket)?.get(key) ?? null;
+    },
+    kvSet: async (bucket, key, val) => {
+      if (bucket === "mem:graph:retrieval-control") {
+        ctrlStore.set(key, structuredClone(val));
+        return;
+      }
+      assert.equal(bucket, retrievalDataScope(controlSchema5, key));
+      if (!shardStores.has(bucket)) shardStores.set(bucket, new Map());
+      shardStores.get(bucket).set(key, structuredClone(val));
+    },
+    kvDelete: async (bucket, key) => {
+      if (bucket === "mem:graph:retrieval-control") {
+        ctrlStore.delete(key);
+        return;
+      }
+      assert.equal(bucket, retrievalDataScope(controlSchema5, key));
+      shardStores.get(bucket)?.delete(key);
+    }
+  });
+
+  const sharedPosting = token("name", "SharedHub", 5);
+  const sharedRootKey = rootKey(controlSchema5, sharedPosting);
+  const sharedRootBucket = retrievalDataScope(controlSchema5, sharedRootKey);
+  const prefix = keyPrefix(controlSchema5);
+
+  let ctrl = controlSchema5;
+  for (let i = 0; i < INLINE_POSTING_IDS; i++) {
+    const id = `gn_s5_${String(i).padStart(2, "0")}`;
+    const res = await apply(ctrl, "node", id, {
+      id,
+      type: "concept",
+      name: "SharedHub",
+      properties: {},
+      sourceObservationIds: [`obs_${i}`],
+      createdAt: "2026-12-07T00:00:00Z"
+    });
+    ctrl = res.next;
+    assert.equal(ctrl.schema, 5);
+  }
+  assert.equal(ctrl.nodes, 32);
+
+  // First 32 IDs stay inline on root.ids with zero entry keys written for sharedPosting
+  const inlineRoot = shardStores.get(sharedRootBucket)?.get(sharedRootKey);
+  assert.equal(inlineRoot.head, null);
+  assert.equal(inlineRoot.count, 32);
+  assert.equal(inlineRoot.ids.length, 32);
+  for (const map of shardStores.values()) {
+    for (const k of map.keys()) {
+      assert.equal(k.startsWith(`${prefix}:e:${sharedPosting}:`), false);
+    }
+  }
+
+  // Every stored record must omit .postings under schema 5
+  const sampleRecKey = recordKey(controlSchema5, "node", "gn_s5_05");
+  const sampleRec = shardStores.get(retrievalDataScope(controlSchema5, sampleRecKey))?.get(sampleRecKey);
+  assert.equal("postings" in sampleRec, false);
+  assert.equal(sampleRec.row.name, "SharedHub");
+
+  // 33rd node overflows to linked list entry while keeping 32 inline IDs
+  const overflowRes = await apply(ctrl, "node", "gn_s5_32", {
+    id: "gn_s5_32",
+    type: "concept",
+    name: "SharedHub",
+    properties: {},
+    sourceObservationIds: ["obs_32"],
+    createdAt: "2026-12-07T00:00:00Z"
+  });
+  ctrl = overflowRes.next;
+  assert.equal(ctrl.nodes, 33);
+  const overflowRoot = shardStores.get(sharedRootBucket)?.get(sharedRootKey);
+  assert.ok(overflowRoot.head !== null);
+  assert.equal(overflowRoot.count, 33);
+  assert.equal(overflowRoot.ids.length, 32);
+  const overflowEntryKey = entryKey(controlSchema5, sharedPosting, overflowRoot.head);
+  const overflowEntry = shardStores.get(retrievalDataScope(controlSchema5, overflowEntryKey))?.get(overflowEntryKey);
+  assert.equal(overflowEntry.id, "gn_s5_32");
+
+  // Deleting an inline ID shrinks root.ids while preserving linked head; deleting overflow clears head
+  ctrl = (await apply(ctrl, "node", "gn_s5_05", null)).next;
+  const afterInlineDel = shardStores.get(sharedRootBucket)?.get(sharedRootKey);
+  assert.equal(afterInlineDel.count, 32);
+  assert.equal(afterInlineDel.ids.length, 31);
+  assert.ok(afterInlineDel.head !== null);
+
+  ctrl = (await apply(ctrl, "node", "gn_s5_32", null)).next;
+  const afterOverflowDel = shardStores.get(sharedRootBucket)?.get(sharedRootKey);
+  assert.equal(afterOverflowDel.head, null);
+  assert.equal(afterOverflowDel.count, 31);
+  assert.equal(afterOverflowDel.ids.length, 31);
+  assert.equal(shardStores.get(retrievalDataScope(controlSchema5, overflowEntryKey))?.has(overflowEntryKey), false);
+
+  // Deleting a unique node deletes its record and empty non-inventory root completely
+  ctrl = (await apply(ctrl, "node", "gn_s5_leaf", {
+    id: "gn_s5_leaf",
+    type: "concept",
+    name: "UniqueLeaf",
+    properties: {},
+    sourceObservationIds: ["obs_leaf"],
+    createdAt: "2026-12-07T00:00:00Z"
+  })).next;
+  const leafRootKey = rootKey(controlSchema5, token("name", "UniqueLeaf", 5));
+  const leafRootBucket = retrievalDataScope(controlSchema5, leafRootKey);
+  assert.equal(shardStores.get(leafRootBucket)?.get(leafRootKey)?.count, 1);
+  ctrl = (await apply(ctrl, "node", "gn_s5_leaf", null)).next;
+  assert.equal(shardStores.get(leafRootBucket)?.has(leafRootKey), false);
+});
+
+test("v4.5 reclaimDeadRetrievalAndOrphanKeys and resolveRetrievalDataBinPaths handle compacted schema 5 shards", async () => {
+  const buildId = "b_reclaim_s5";
+  const control = { buildId, schema: 5 };
+  const scopeFor = (k) => retrievalDataScope(control, k);
+  const prefix = keyPrefix(control);
+
+  const invPosting = Array.from(getInventoryPostings(5))[0];
+  const invRootKey = rootKey(control, invPosting);
+  const deadGraveRecKey = recordKey(control, "node", "gn_dead_grave_s5");
+  const deadBinEdgeKey = recordKey(control, "edge", "ge_dead_bin_s5");
+  const deadEmptyRootKey = rootKey(control, token("name", "DeadS5Empty", 5));
+  const nowActiveRootKey = rootKey(control, token("name", "LiveS5Inline", 5));
+
+  const shardStores = new Map();
+  const putShard = (k, val) => {
+    const b = scopeFor(k);
+    if (!shardStores.has(b)) shardStores.set(b, new Map());
+    shardStores.get(b).set(k, val);
+  };
+  // Schema 5 tombstones omit .postings
+  putShard(deadGraveRecKey, { row: null, incomplete: false });
+  putShard(deadBinEdgeKey, { row: null, incomplete: true });
+  putShard(deadEmptyRootKey, { head: null, count: 0 });
+  putShard(nowActiveRootKey, { head: null, count: 1, ids: ["gn_live"] });
+  putShard(invRootKey, { head: null, count: 0 });
+
+  const nodeDegrees = new Map([["gn_live", 1], ["gn_orphan_s5", 2]]);
+  const nameIndex = new Map([["concept|LiveNode", "gn_live"], ["concept|OrphanS5", "gn_dead"]]);
+  const edgeKeys = new Map([["gn_live|gn_live|uses", "ge_live"], ["gn_live|gn_dead|uses", "ge_dead"]]);
+
+  const generationId = "aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee";
+  const engine = {
+    generationId,
+    async kvList(bucket) {
+      if (bucket === "mem:graph:nodes") return [{ id: "gn_live", type: "concept", name: "LiveNode" }];
+      if (bucket === "mem:graph:edges") {
+        return [{ id: "ge_live", sourceNodeId: "gn_live", targetNodeId: "gn_live", type: "uses", isLatest: true }];
+      }
+      return [];
+    },
+    async kvListKeys(bucket) {
+      if (bucket === "mem:graph:node-degree") return Array.from(nodeDegrees.keys());
+      if (bucket === "mem:graph:name-index") return Array.from(nameIndex.keys());
+      if (bucket === "mem:graph:edge-key") return Array.from(edgeKeys.keys());
+      return [];
+    },
+    async kvGet(bucket, key) {
+      if (bucket === "mem:graph:retrieval-control") return control;
+      if (bucket.startsWith("mem:graph:retrieval-data:shard:")) {
+        assert.equal(bucket, scopeFor(key));
+        return shardStores.get(bucket)?.get(key) ?? null;
+      }
+      return null;
+    },
+    async kvDelete(bucket, key) {
+      if (bucket.startsWith("mem:graph:retrieval-data:shard:")) {
+        assert.equal(bucket, scopeFor(key));
+        shardStores.get(bucket)?.delete(key);
+      }
+      if (bucket === "mem:graph:node-degree") nodeDegrees.delete(key);
+      if (bucket === "mem:graph:name-index") nameIndex.delete(key);
+      if (bucket === "mem:graph:edge-key") edgeKeys.delete(key);
+    }
+  };
+
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "agm-reclaim-s5-test-"));
+  const stateStoreDir = path.join(tmpDir, "state_store.db");
+  fs.mkdirSync(stateStoreDir, { recursive: true });
+  const graveyardPath = path.join(tmpDir, "graveyard.jsonl");
+  const prevDataDir = process.env.AGENTMEMORY_DATA_DIR;
+  try {
+    fs.writeFileSync(
+      graveyardPath,
+      JSON.stringify({
+        kind: "node",
+        node: { id: "gn_dead_grave_s5", type: "concept", name: "DeadGraveS5", sourceObservationIds: [] }
+      }) + "\n"
+    );
+
+    const shardSnapshots = new Map();
+    const addToSnapshot = (k, val) => {
+      assert.ok(k.startsWith(`${prefix}:`));
+      const hex = scopeFor(k).slice(-2);
+      if (!shardSnapshots.has(hex)) shardSnapshots.set(hex, {});
+      shardSnapshots.get(hex)[k] = val;
+    };
+    addToSnapshot(deadBinEdgeKey, { row: null, incomplete: true });
+    addToSnapshot(deadEmptyRootKey, { head: null, count: 0 });
+    addToSnapshot(nowActiveRootKey, { head: null, count: 0 });
+    addToSnapshot(invRootKey, { head: null, count: 0 });
+
+    const genSuffix = `%3Ageneration%3A${encodeURIComponent(generationId)}`;
+    for (const [hex, obj] of shardSnapshots.entries()) {
+      const binFile = path.join(stateStoreDir, `mem%3Agraph%3Aretrieval-data%3Ashard%3A${hex}${genSuffix}.bin`);
+      fs.writeFileSync(binFile, Buffer.concat([Buffer.from(JSON.stringify(obj)), Buffer.from([0, 1, 2, 3])]));
+    }
+
+    process.env.AGENTMEMORY_DATA_DIR = tmpDir;
+    const discovered = resolveRetrievalDataBinPaths(control, { scanStateStoreFile: true, generationId });
+    assert.equal(discovered.length, shardSnapshots.size);
+
+    const dryReport = await reclaimDeadRetrievalAndOrphanKeys(engine, {
+      dryRun: true,
+      graveyardPath,
+      scanStateStoreFile: true
+    });
+    assert.equal(dryReport.indexSchema, 5);
+    assert.equal(dryReport.tombstoneNodesFound, 1);
+    assert.equal(dryReport.tombstoneEdgesFound, 1);
+    assert.equal(dryReport.emptyRootsFound, 1);
+    assert.equal(dryReport.totalKeysDeleted, 0);
+
+    const liveReport = await reclaimDeadRetrievalAndOrphanKeys(engine, {
+      dryRun: false,
+      graveyardPath,
+      scanStateStoreFile: true
+    });
+    assert.equal(liveReport.status, "reclaimed");
+    assert.equal(liveReport.indexSchema, 5);
+    assert.equal(liveReport.totalKeysDeleted, 6);
+    assert.equal(shardStores.get(scopeFor(deadGraveRecKey))?.has(deadGraveRecKey), false);
+    assert.equal(shardStores.get(scopeFor(deadBinEdgeKey))?.has(deadBinEdgeKey), false);
+    assert.equal(shardStores.get(scopeFor(deadEmptyRootKey))?.has(deadEmptyRootKey), false);
+    assert.equal(shardStores.get(scopeFor(nowActiveRootKey))?.has(nowActiveRootKey), true);
+    assert.equal(shardStores.get(scopeFor(invRootKey))?.has(invRootKey), true);
+    assert.equal(nodeDegrees.has("gn_orphan_s5"), false);
+    assert.equal(nameIndex.has("concept|OrphanS5"), false);
     assert.equal(edgeKeys.has("gn_live|gn_dead|uses"), false);
   } finally {
     if (prevDataDir === undefined) delete process.env.AGENTMEMORY_DATA_DIR;

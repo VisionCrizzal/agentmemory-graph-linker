@@ -1,4 +1,4 @@
-# AgentMemory Knowledge Graph Linker Reference (v4.4)
+# AgentMemory Knowledge Graph Linker Reference (v4.5)
 
 ## 1. The `maxReads: 4096` KV Budget Architecture
 
@@ -61,9 +61,9 @@ estimatedReads = 2 + pageNodes.length + 1 + pageNodes.length + sum(1 + 2 * globa
 
 In AgentMemory, every node and edge lives across **5 synchronized KV layers** inside the Rust `iii-engine` (scoped by active `generation` in `mem:graph:control`):
 
-1. **Retrieval Index Data (`mem:graph:retrieval-data` in schema 2 / `mem:graph:retrieval-data:shard:00`..`3f` in `@agentmemory/agentmemory@0.9.34` schema 3, #1840)**:
-   - Stores projections under `${buildId}:record:${kind}:${sha256(JSON.stringify(id))}` and maintains doubly-linked LIFO posting lists (`${buildId}:root:${posting}` and `${buildId}:entry:${posting}:${memberId}`) for `nodes`, `edges`, `name`, `character`, `observation`, `adjacency`, `edgeKey`, and `edgeObservation`.
-   - Under **schema 3** (`control.schema === 3`), `retrievalDataScope(control, key)` hashes each key deterministically into one of `RETRIEVAL_DATA_SHARD_COUNT = 64` scopes via `parseInt(last2Hex, 16) % 64` (`mem:graph:retrieval-data:shard:00`..`3f`), keeping `singleScopeBytes` well below `iii`'s `64 MiB` transport frame limit; `isGraphScope(scope)` ensures `createGraphKvEngine` applies `:generation:<uuid>` to every shard scope too.
+1. **Retrieval Index Data (`mem:graph:retrieval-data` in schema 2 / `mem:graph:retrieval-data:shard:00`..`3f` in schema 3/4/5)**:
+   - Under **schema 2 & 3**: stores projections under `${buildId}:record:${kind}:${sha256_hex(id)}` and doubly-linked LIFO posting lists (`${buildId}:root:${posting}`, `${buildId}:entry:${posting}:${memberId}`). Under **schema 3** (`control.schema === 3`), `retrievalDataScope(control, key)` routes keys across `RETRIEVAL_DATA_SHARD_COUNT = 64` scopes via `parseInt(last2Hex, 16) % 64`.
+   - Under **schema 4 & 5 (`@agentmemory/agentmemory@0.9.35`)**: uses 22-char `base64url` digests and `SHORT_DIGEST_ALPHABET` modulo-64 sharding across `mem:graph:retrieval-data:shard:00..3f`, stores up to `INLINE_POSTING_IDS = 32` (`<= 4096` bytes) directly inside `root.ids` before overflowing into linked `entry` items, and deletes roots whenever `count === 0`. Under **schema 5**, `keyPrefix` shrinks keys to `${hash5(buildId).slice(0, 10)}:r{n|e|h}:${idHash}`, `:o:${posting}`, `:e:${posting}:${memberId}`, and `storedRecord` omits `.postings` (derived on demand by `storedPostings` / `postingsOf`).
    - Under **schema 2** (or mock controls omitting `schema`), `retrievalDataScope` falls back cleanly to `"mem:graph:retrieval-data"`.
    - Enforces **`MAX_POSTINGS = 192`** postings per record.
 2. **Retrieval Index Control (`mem:graph:retrieval-control`, key `"current"`)**:
@@ -132,27 +132,27 @@ In AgentMemory, every node and edge lives across **5 synchronized KV layers** in
 
 ### Verification Gate (`--verify-json [--strict]`)
 `runVerifyJson` & `evaluateVerifyInvariants` run a non-destructive read-only sweep combining `POST /agentmemory/graph/query` (`limit: 500`), `GET /agentmemory/graph/index`, `GET /agentmemory/graph/stats`, `performGraphAudit`, `estimateSubgraphReadCost`, and `maintenance.lock` status:
-- Returns `{ status: "verified" | "failed", version: "4.4", strict, invariants: { unlinkedCount, globalDeg0Count, incompleteRecords, auditReducible, truncated, pageTruncated, budgetExhausted, estimatedReads, maxReads, headroomReads, maintenanceLockActive, coverage, indexState, indexReady, indexSchema, singleScopeBytes, viewNodes, viewEdges, totalStoreNodes, totalStoreEdges, ... }, checks: { viewLinked, globalConnected, indexComplete, auditClean, untruncated, budgetWithinLimit, strictBudgetOk, indexReady, maintenanceUnlocked } }`.
+- Returns `{ status: "verified" | "failed", version: "4.5", strict, invariants: { unlinkedCount, globalDeg0Count, incompleteRecords, auditReducible, truncated, pageTruncated, budgetExhausted, estimatedReads, maxReads, headroomReads, maintenanceLockActive, coverage, indexState, indexReady, indexSchema, singleScopeBytes, viewNodes, viewEdges, totalStoreNodes, totalStoreEdges, ... }, checks: { viewLinked, globalConnected, indexComplete, auditClean, untruncated, budgetWithinLimit, strictBudgetOk, indexReady, maintenanceUnlocked } }`.
 - Exits `0` iff `unlinkedCount === 0 && globalDeg0Count === 0 && incompleteRecords === 0 && auditReducible === 0 && (!strict || !budgetExhausted)`; otherwise exits `1`.
 - Note on `@agentmemory/agentmemory` pagination vs. read budget: `POST /agentmemory/graph/query { limit: 500 }` sets `truncated: true` whenever `totalStoreNodes > 500` (non-null cursor) OR `reader.exhausted` exceeds `maxReads: 4096`. v4.3 computes `budgetExhausted` directly via `estimateSubgraphReadCost(viewNodes, allEdges)` (`estimatedReads > 4096`), keeping `pageTruncated` informational so healthy stores with `> 500` nodes pass `--verify-json --strict` whenever `estimatedReads <= 4096`.
 
 ---
 
-## 7. Real `iii-engine` RAM, `0.9.33`/`0.9.34` Compatibility & Extraction Optimization (`--optimize-ram`, `--reclaim-dead`, `--heal`)
+## 7. Real `iii-engine` RAM, `0.9.33`/`0.9.34`/`0.9.35` Compatibility & Extraction Optimization (`--optimize-ram`, `--reclaim-dead`, `--heal`)
 
-Why AgentMemory grows in RAM/disk and drops frames on `@agentmemory/agentmemory@0.9.33` / `0.9.34` (`iii 0.25.1`):
-- `state_store.db` is loaded completely into `state-0.22.22` worker RAM (~4x JSON-to-Rust expansion). Deleting nodes/edges historically overwrote `record:*` with `{ row: null, postings: [] }` tombstones and retained `{ head: null, count: 0 }` empty posting roots.
+Why AgentMemory grows in RAM/disk and drops frames on `@agentmemory/agentmemory@0.9.33`–`0.9.35` (`iii 0.25.1`):
+- `state_store.db` is loaded completely into `state-0.22.22` worker RAM (~4x JSON-to-Rust expansion). Deleting nodes/edges historically overwrote `record:*` with tombstones and retained empty posting roots.
 - `worker-compose.yaml` sets `AGENTMEMORY_DATA_DIR=~/Library/Application Support/agentmemory`, while `graph-linker` / `smart-router` write `~/.agentmemory/maintenance.lock`.
-- `state::list_keys` on unsharded schema 2 `mem:graph:retrieval-data` exceeds the 64 MiB (`67108864` byte) `iii` WebSocket limit (`0.9.34` schema 3 shards retrieval data across 64 scopes to prevent single-scope frame bloat).
+- `state::list_keys` on unsharded schema 2 `mem:graph:retrieval-data` exceeds the 64 MiB (`67108864` byte) `iii` WebSocket limit (`0.9.34` schema 3 shards retrieval data across 64 scopes; `0.9.35` schema 5 further compacts digests, inline postings, and derived record postings).
 
 `node graph-linker.mjs --optimize-ram` / `--heal` / `--reclaim-dead`:
 1. Tunes `~/.agentmemory/.env` with **`MAX_OBS_PER_SESSION=0`** (unlimited observations per session, preventing dead-letter drops) and `AGENTMEMORY_CAPTURE_OUTPUT_MAX=3500`.
-2. Patches `dist/*.mjs` across all 10 `0.9.33`/`0.9.34` anchors via `applyDistContentPatches`:
+2. Patches `dist/*.mjs` across all 10 `0.9.33`/`0.9.34`/`0.9.35` anchors via `applyDistContentPatches`:
    - `maxReads: 4096` (`8MB`), `parseAttrs` XML decoding, AND `parseTemporalGraphXml` XML attribute/property decoding.
    - **`MAX_HEURISTIC_EDGES_PER_OBS = 4`** (reduced from `12`) and **`mem::graph-extract` `obsIds.slice(-32)`** audit target cap.
    - **Dual-path `maintenance.lock` guards** checking both `AGENTMEMORY_DATA_DIR/maintenance.lock` and `~/.agentmemory/maintenance.lock` in `mem::graph-extract` and `event::session::stopped` (`graph_wm:<sessionId>`).
    - **`extractGraphHeuristics` & `mem::graph-extract` noise/orphan guard**: Normalizes NFKC + Unicode hyphens, drops scratch paths & unmapped CJK, and filters degree-0 orphan nodes unless `isDirectXml || allowIsolated === true`.
-3. `createApplyRetrievalRecord` uses `kvDelete` on `record:*` (`input === null`) and deletes empty non-inventory `root:*` (while preserving `nodes`/`edges`/`historyEdges` inventory roots), routing via `retrievalDataScope(control, key)` across schema 2 or 64-shard schema 3. `--reclaim-dead` uses `resolveRetrievalDataBinPaths` to discover schema 2 `.bin` or schema 3 `mem%3Agraph%3Aretrieval-data%3Ashard%3A00..3f.bin` snapshots (including `:generation:<uuid>` suffixes), verifies every candidate live via `kvGet(scopeFor(key), key)`, and sweeps orphaned `node-degree`/`name-index`/`edge-key` keys without calling `kvList` on retrieval data. `listScopeWithFallback` chunks `state::get` by key whenever `payload_too_large` occurs.
+3. `createApplyRetrievalRecord` uses `kvDelete` on deleted records (`input === null`) and prunes empty roots (`compact` schema 4/5 deletes any root at `count === 0`, while schema <= 3 preserves empty inventory roots), routing via `retrievalDataScope(control, key)` across schema 2 or 64-shard schema 3/4/5. `--reclaim-dead` uses `resolveRetrievalDataBinPaths` to discover schema 2 `.bin` or schema 3/4/5 `mem%3Agraph%3Aretrieval-data%3Ashard%3A00..3f.bin` snapshots (including `:generation:<uuid>` suffixes), verifies every candidate live via `kvGet(scopeFor(key), key)` (`{ row: null }` tombstones with or without `.postings`), and sweeps orphaned `node-degree`/`name-index`/`edge-key` keys without calling `kvList` on retrieval data. `listScopeWithFallback` chunks `state::get` by key whenever `payload_too_large` occurs.
 
 ---
 
@@ -174,6 +174,10 @@ Additional v4.4 router hardening:
 ---
 
 ## 9. Changelog
+
+### v4.5 (2026-12-07) — `@agentmemory/agentmemory@0.9.35` Compact 64-Shard Schema 5 & Schema 2/3/4 Compatibility
+- **Compact `schema: 5` & `schema: 4` Retrieval Index Engine**: Implemented `22`-char `base64url` hashing, `SHORT_DIGEST_ALPHABET` modulo-64 sharding in `retrievalDataScope(control, key)`, `10`-char `keyPrefix` (`:rn:`/`:re:`/`:rh:`/`:o:`/`:e:`), inline posting arrays (`INLINE_POSTING_IDS = 32`, `INLINE_POSTING_BYTES = 4096`) with doubly-linked list overflow, empty root cleanup at `count === 0`, and derived postings (`postingsOf`, `storedRecord`, `storedPostings`) that omit redundant `.postings` arrays from `schema: 5` records — while keeping 100% backward compatibility with `schema: 2` and `schema: 3`.
+- **Schema 5 `.bin` Reclamation & Installer Flag**: Extended `resolveRetrievalDataBinPaths` (`schema >= 3`) and `reclaimDeadRetrievalAndOrphanKeys` to match compacted `:rn:`/`:re:`/`:rh:`/`:o:` prefixes and posting-less tombstones, added `--no-restart` offline patch mode to `install.sh`, and bumped `VERSION` / `PLANNER_VERSION` to `"4.5"`.
 
 ### v4.4 (2026-11-29) — `@agentmemory/agentmemory@0.9.34` 64-Shard Schema 3, Schema 2 Compatibility & Smart Router v4.4
 - **64-Shard Graph Retrieval Index Routing (#1840)**: Added `RETRIEVAL_DATA_SHARD_COUNT = 64`, `isGraphScope`, `retrievalDataShardScope`, and `retrievalDataScope(control, key)` matching `@agentmemory/agentmemory@0.9.34` 1-to-1; routes `createApplyRetrievalRecord` and `createGraphKvEngine` (`resolveScope` generation suffixing) across `mem:graph:retrieval-data:shard:00..3f` under `schema: 3` while preserving full `schema: 2` (`mem:graph:retrieval-data`) backward compatibility.
