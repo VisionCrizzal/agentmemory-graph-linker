@@ -1,4 +1,4 @@
-# AgentMemory Knowledge Graph Linker Reference (v4.5.2)
+# AgentMemory Knowledge Graph Linker Reference (v4.5.3)
 
 ## 1. The `maxReads: 4096` KV Budget Architecture
 
@@ -133,8 +133,9 @@ In AgentMemory, every node and edge lives across **5 synchronized KV layers** in
 
 ### Verification Gate (`--verify-json [--strict]`)
 `runVerifyJson` & `evaluateVerifyInvariants` run a non-destructive read-only sweep combining `POST /agentmemory/graph/query` (`limit: 500`), `GET /agentmemory/graph/index`, `GET /agentmemory/graph/stats`, `performGraphAudit`, `estimateSubgraphReadCost`, and `maintenance.lock` status:
-- Returns `{ status: "verified" | "failed", version: "4.5.2", strict, invariants: { unlinkedCount, globalDeg0Count, incompleteRecords, auditReducible, truncated, pageTruncated, budgetExhausted, estimatedReads, maxReads, headroomReads, maintenanceLockActive, coverage, indexState, indexReady, indexSchema, singleScopeBytes, viewNodes, viewEdges, totalStoreNodes, totalStoreEdges, ... }, checks: { viewLinked, globalConnected, indexComplete, auditClean, untruncated, budgetWithinLimit, strictBudgetOk, indexReady, maintenanceUnlocked } }`.
-- Exits `0` iff `unlinkedCount === 0 && globalDeg0Count === 0 && incompleteRecords === 0 && auditReducible === 0 && (!strict || !budgetExhausted)`; otherwise exits `1`.
+- Counts non-self-loop global degrees separately from `selfLoopCount` and splits `unlinkedCount` into `trulyIsolatedViewCount` (`nonSelfDeg === 0`) and `viewOnlyUnlinkedCount` (`nonSelfDeg >= 1`).
+- Returns `{ status: "verified" | "failed", version: "4.5.3", strict, invariants: { unlinkedCount, trulyIsolatedViewCount, viewOnlyUnlinkedCount, globalDeg0Count, selfLoopCount, incompleteRecords, auditReducible, truncated, pageTruncated, budgetExhausted, estimatedReads, maxReads, headroomReads, maintenanceLockActive, coverage, indexState, indexReady, indexSchema, singleScopeBytes, viewNodes, viewEdges, totalStoreNodes, totalStoreEdges, ... }, checks: { viewLinked, noTrulyIsolatedInView, globalConnected, noSelfLoops, indexComplete, auditClean, untruncated, budgetWithinLimit, strictBudgetOk, indexReady, maintenanceUnlocked } }`.
+- Exits `0` iff `trulyIsolatedViewCount === 0 && globalDeg0Count === 0 && selfLoopCount === 0 && incompleteRecords === 0 && auditReducible === 0 && (!strict || !budgetExhausted)` (keeps legacy `viewLinked` fallback when `trulyIsolatedViewCount` is omitted); otherwise exits `1`.
 - Note on `@agentmemory/agentmemory` pagination vs. read budget: `POST /agentmemory/graph/query { limit: 500 }` sets `truncated: true` whenever `totalStoreNodes > 500` (non-null cursor) OR `reader.exhausted` exceeds `maxReads: 4096`. v4.3 computes `budgetExhausted` directly via `estimateSubgraphReadCost(viewNodes, allEdges)` (`estimatedReads > 4096`), keeping `pageTruncated` informational so healthy stores with `> 500` nodes pass `--verify-json --strict` whenever `estimatedReads <= 4096`.
 
 ---
@@ -175,6 +176,11 @@ Additional v4.4 router hardening:
 ---
 
 ## 9. Changelog
+
+### v4.5.3 (2026-12-19) — Zero-Fabrication `runBeautify`, Self-Loop Cleanup & `viewOnlyUnlinked` Verification Separation
+- **Zero-Fabrication `runBeautify` & `pickAnchorForIsolatedNode` (`graph-linker.mjs`)**: Stopped `runBeautify` from force-linking `viewOnlyUnlinked` (`globalDeg >= 1`) nodes via round-robin `uses` `w=0.9` edges by default (`forceViewLinks = false`, opt-in via `--force-view-links`). Links ONLY genuinely isolated nodes (`globalDeg === 0`) via 3-priority `pickAnchorForIsolatedNode`: shared observation (`related_to`, `w=0.4`) -> same-domain token overlap (`related_to`, `w=0.35`) -> domain anchor fallback (`related_to`, `w=0.35`), avoiding redundant `rebuildSnapshot` calls when zero edits occur.
+- **Built-In Self-Loop Cleaner (`--clean-self-loops` / `removeSelfLoopEdges`)**: Audits `mem:graph:edges` for `sourceNodeId === targetNodeId`, archives to Cold Graveyard (`reason: "self_loop_removed"`), deletes across all 5 KV layers, recomputes `node-degree`, and rebuilds the snapshot (wired automatically into `--maintain` right after `--dedup`).
+- **`--verify-json [--strict]` & `--maintain` Overhaul**: Separated `trulyIsolatedViewCount` from `viewOnlyUnlinkedCount` and added `selfLoopCount` / `checks.noSelfLoops` / `checks.noTrulyIsolatedInView` in `evaluateVerifyInvariants` & `runVerifyJson`; updated `runMaintainCycle` to skip `beautifyPass1` when `globalDeg0Count === 0` (unless `--force-view-links`) and omit `beautifySweep` unless `--force-view-links`; bumped `VERSION` / `PLANNER_VERSION` to `"4.5.3"` (`48/48` unit tests passing).
 
 ### v4.5.2 (2026-12-19) — Helium-Proof Closed-Loop `--maintain` & Symbolic Safety Guardrails (`0.9.35`–`0.9.37`)
 - **Closed-Loop `--maintain` Pipeline (`runMaintainCycle` in `graph-linker.mjs`)**: Added a single-command maintenance workflow (supports `--dry-run`, `--target-reads N` defaulting to `3750`, `--compact-graveyard`, `--graveyard-days N`, `--no-auto-safe`, `--no-strict`, `--full`) that runs `applySystemAndRamPatches` -> temporary lock -> `dedup` -> `autoSafe` merges -> `runBeautify` (`skipLock: true`) -> conditional `compactRedundantEdges` + automatic post-compaction boundary `beautifySweep` -> `reclaimDeadRetrievalAndOrphanKeys` -> optional `compactGraveyardFile` -> guaranteed `finally` lock release -> `runVerifyJson --strict`. Keeps compaction JSON compact by default (omitting `compactedEdges` and `hotHubsAfter` unless `--full` is passed).

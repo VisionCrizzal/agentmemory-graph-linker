@@ -1,23 +1,24 @@
 #!/usr/bin/env node
 /**
- * AgentMemory Knowledge Graph Linker, Beautifier, Cleaner, Deduplicator & Healer (v4.5.2)
+ * AgentMemory Knowledge Graph Linker, Beautifier, Cleaner, Deduplicator & Healer (v4.5.3)
  * Hybrid Neuro-Symbolic / Verification-First & Token-Efficient Graph Toolkit for Antigravity
  *
  * Usage:
- *   node graph-linker.mjs --maintain [--target-reads N] [--limit N] [--compact-graveyard] [--graveyard-days N] [--no-auto-safe] [--no-strict] [--full] [--dry-run] [--quiet|--json] [--minify]
+ *   node graph-linker.mjs --maintain [--target-reads N] [--limit N] [--compact-graveyard] [--graveyard-days N] [--no-auto-safe] [--no-strict] [--force-view-links] [--full] [--dry-run] [--quiet|--json] [--minify]
  *   node graph-linker.mjs --status [--quiet|--json]
  *   node graph-linker.mjs --verify-json [--strict] [--quiet|--json]
  *   node graph-linker.mjs --lock   [<reason>]
  *   node graph-linker.mjs --unlock
  *   node graph-linker.mjs --audit  [--days 14] [--quiet|--json]
  *   node graph-linker.mjs --dedup  [--auto-safe] [--quiet|--json]
+ *   node graph-linker.mjs --clean-self-loops [--dry-run] [--quiet|--json]
  *   node graph-linker.mjs --rename "<old_name_or_id>" "<new_name>" [--type <new_type>]
  *   node graph-linker.mjs --prune  [--days 14] [--include-stale] [--include-hallucinations]
  *   node graph-linker.mjs --restore "<node_or_edge_id_or_name|--last|--list>" [--from-archive]
  *   node graph-linker.mjs --graveyard-compact [--days 14] [--dry-run] [--quiet|--json]
  *   node graph-linker.mjs --reclaim-dead [--dry-run] [--quiet|--json]
  *   node graph-linker.mjs --optimize-ram
- *   node graph-linker.mjs --beautify
+ *   node graph-linker.mjs --beautify [--force-view-links] [--quiet|--json]
  *   node graph-linker.mjs --delete "<node_name_or_id>" ["<more_names_or_ids>..."]
  *   node graph-linker.mjs --heal   (alias: --drain)
  *   node graph-linker.mjs --logs   [--reset-cursor]
@@ -53,24 +54,25 @@ import {
   runApplyAndCompactCycle
 } from "./semantic-planner.mjs";
 
-const VERSION = "4.5.2";
+const VERSION = "4.5.3";
 
 const USAGE_TEXT = `AgentMemory Graph Linker v${VERSION}
 Usage:
-  node graph-linker.mjs --maintain [--target-reads N] [--limit N] [--compact-graveyard] [--graveyard-days N] [--no-auto-safe] [--no-strict] [--full] [--dry-run] [--quiet|--json] [--minify]
+  node graph-linker.mjs --maintain [--target-reads N] [--limit N] [--compact-graveyard] [--graveyard-days N] [--no-auto-safe] [--no-strict] [--force-view-links] [--full] [--dry-run] [--quiet|--json] [--minify]
   node graph-linker.mjs --status [--quiet|--json]
   node graph-linker.mjs --verify-json [--strict] [--quiet|--json]
   node graph-linker.mjs --lock   [<reason>]
   node graph-linker.mjs --unlock
   node graph-linker.mjs --audit  [--days 14] [--quiet|--json]
   node graph-linker.mjs --dedup  [--auto-safe] [--quiet|--json]
+  node graph-linker.mjs --clean-self-loops [--dry-run] [--quiet|--json]
   node graph-linker.mjs --rename "<old_name_or_id>" "<new_name>" [--type <new_type>]
   node graph-linker.mjs --prune  [--days 14] [--include-stale] [--include-hallucinations]
   node graph-linker.mjs --restore "<node_or_edge_id_or_name|--last|--list>" [--from-archive]
   node graph-linker.mjs --graveyard-compact [--days 14] [--dry-run] [--quiet|--json]
   node graph-linker.mjs --reclaim-dead [--dry-run] [--quiet|--json]
   node graph-linker.mjs --optimize-ram
-  node graph-linker.mjs --beautify
+  node graph-linker.mjs --beautify [--force-view-links] [--quiet|--json]
   node graph-linker.mjs --delete "<node_name_or_id>" ["<more_names_or_ids>..."]
   node graph-linker.mjs --heal   (alias: --drain)
   node graph-linker.mjs --logs   [--reset-cursor]
@@ -4373,6 +4375,252 @@ async function runHeal(secret) {
   process.exit(0);
 }
 
+const ISOLATED_TOKEN_STOPWORDS = new Set([
+  "the", "and", "for", "with", "from", "this", "that", "into", "file", "node",
+  "data", "test", "app", "system", "config", "update", "focus", "check", "fix",
+  "core", "tool", "tools", "mode", "state", "user", "log", "logs"
+]);
+
+function tokenizeForIsolatedMatch(name) {
+  const clean = normalizeSoftHyphens(unescapeXml(String(name || ""))).toLowerCase();
+  const parts = clean.split(/[^a-z0-9à-ỹ]+/).filter(Boolean);
+  return parts.filter((t) => t.length >= 3 && !ISOLATED_TOKEN_STOPWORDS.has(t));
+}
+
+/**
+ * Selects a low-risk semantic anchor for a genuinely isolated node (globalDeg === 0):
+ * Priority 1: shared sourceObservationIds with a connected node (related_to, w=0.4)
+ * Priority 2: same thematic domain + meaningful token overlap (related_to, w=0.35)
+ * Priority 3: curated domain anchor fallback (related_to, w=0.35)
+ */
+function pickAnchorForIsolatedNode(iso, connectedNodes, obsToNodes, projectedDegree, domain) {
+  const obsIds = Array.isArray(iso?.sourceObservationIds) ? iso.sourceObservationIds : [];
+  if (obsIds.length > 0 && obsToNodes instanceof Map) {
+    const sharedCounts = new Map();
+    const candidateById = new Map();
+    for (const obsId of obsIds) {
+      for (const c of obsToNodes.get(obsId) || []) {
+        if (!c || c.id === iso.id) continue;
+        if (c.name === iso.name && c.type === iso.type) continue;
+        if (isTransientScratchNode(c) || (projectedDegree.get(c.id) || 0) >= 18) continue;
+        sharedCounts.set(c.id, (sharedCounts.get(c.id) || 0) + 1);
+        candidateById.set(c.id, c);
+      }
+    }
+    if (candidateById.size > 0) {
+      const sorted = Array.from(candidateById.values()).sort(
+        (a, b) =>
+          (sharedCounts.get(b.id) || 0) - (sharedCounts.get(a.id) || 0) ||
+          (projectedDegree.get(a.id) || 0) - (projectedDegree.get(b.id) || 0) ||
+          String(a.id).localeCompare(String(b.id))
+      );
+      return {
+        anchor: sorted[0],
+        type: "related_to",
+        weight: 0.4,
+        matchReason: "shared_observation"
+      };
+    }
+  }
+
+  const isoTokens = new Set(tokenizeForIsolatedMatch(iso?.name));
+  if (isoTokens.size > 0 && Array.isArray(connectedNodes)) {
+    let bestCandidate = null;
+    let bestOverlap = 0;
+    let bestDeg = Infinity;
+    for (const c of connectedNodes) {
+      if (!c || c.id === iso.id) continue;
+      if (c.name === iso.name && c.type === iso.type) continue;
+      if (c._domainId !== domain.id || isTransientScratchNode(c)) continue;
+      const deg = projectedDegree.get(c.id) || 0;
+      if (deg >= 18) continue;
+      const cTokens = tokenizeForIsolatedMatch(c.name);
+      let overlap = 0;
+      for (const tok of cTokens) {
+        if (isoTokens.has(tok)) overlap += 1;
+      }
+      if (overlap >= 1) {
+        if (
+          overlap > bestOverlap ||
+          (overlap === bestOverlap &&
+            (deg < bestDeg ||
+              (deg === bestDeg && String(c.id).localeCompare(String(bestCandidate?.id || "")) < 0)))
+        ) {
+          bestCandidate = c;
+          bestOverlap = overlap;
+          bestDeg = deg;
+        }
+      }
+    }
+    if (bestCandidate) {
+      return {
+        anchor: bestCandidate,
+        type: "related_to",
+        weight: 0.35,
+        matchReason: "same_domain_token_overlap"
+      };
+    }
+  }
+
+  const primary = domain?.anchor;
+  const fallbackAnchor =
+    primary && (iso?.name !== primary.name || iso?.type !== primary.type)
+      ? primary
+      : domain?.subAnchor;
+  return {
+    anchor: fallbackAnchor,
+    type: "related_to",
+    weight: 0.35,
+    matchReason: "domain_anchor_fallback"
+  };
+}
+
+/**
+ * Safely removes self-loop edges (sourceNodeId === targetNodeId) across all 5 KV layers
+ * after archiving each record to Cold Graveyard (`reason: "self_loop_removed"`).
+ */
+async function removeSelfLoopEdges(deps = {}, options = {}) {
+  const secret = deps.secret ?? getSecret();
+  const graveyardPath = options.graveyardPath || deps.graveyardPath || GRAVEYARD_PATH;
+  const rebuildFn = deps.rebuildSnapshot || rebuildSnapshot;
+  const dryRun = Boolean(options.dryRun);
+  const skipSnapshot = Boolean(options.skipSnapshot);
+  const ownsEngine = !deps.engine;
+  const engine = deps.engine || (await createGraphKvEngine("graph-linker-self-loops"));
+
+  try {
+    const [nodesRaw, edgesRaw] = await Promise.all([
+      engine.kvList("mem:graph:nodes"),
+      engine.kvList("mem:graph:edges")
+    ]);
+    const nodes = (nodesRaw || []).filter((n) => n && n.id);
+    const edges = (edgesRaw || []).filter((e) => e && e.id);
+    const nodeById = new Map(nodes.map((n) => [n.id, n]));
+    const selfLoops = edges.filter((e) => e.sourceNodeId && e.sourceNodeId === e.targetNodeId);
+
+    if (dryRun) {
+      return {
+        status: "dry_run",
+        version: VERSION,
+        dryRun: true,
+        selfLoopsFound: selfLoops.length,
+        removedCount: 0,
+        affectedNodesCount: 0
+      };
+    }
+
+    if (selfLoops.length === 0) {
+      return {
+        status: "clean",
+        version: VERSION,
+        dryRun: false,
+        selfLoopsFound: 0,
+        removedCount: 0,
+        affectedNodesCount: 0,
+        graveyardEntriesWritten: 0
+      };
+    }
+
+    const selfLoopIds = new Set(selfLoops.map((e) => e.id));
+    const remainingEdges = edges.filter((e) => !selfLoopIds.has(e.id));
+
+    fs.mkdirSync(path.dirname(graveyardPath), { recursive: true });
+    const now = new Date().toISOString();
+    const lines = selfLoops.map((edge) => {
+      const node = nodeById.get(edge.sourceNodeId) || null;
+      return JSON.stringify({
+        archivedAt: now,
+        kind: "edge",
+        reason: "self_loop_removed",
+        edge,
+        sourceNode: node ? { id: node.id, name: node.name, type: node.type } : null,
+        targetNode: node ? { id: node.id, name: node.name, type: node.type } : null
+      });
+    });
+    fs.appendFileSync(graveyardPath, lines.join("\n") + "\n");
+
+    let control =
+      typeof engine.kvGet === "function"
+        ? await engine.kvGet("mem:graph:retrieval-control", "current").catch(() => null)
+        : null;
+    for (const edge of selfLoops) {
+      if (control && typeof engine.applyRetrievalRecord === "function") {
+        const { next } = await engine.applyRetrievalRecord(control, "edge", edge.id, null);
+        control = next;
+      }
+    }
+
+    const survivingByEdgeKey = new Map();
+    for (const e of remainingEdges) {
+      if (e.isLatest === false) continue;
+      survivingByEdgeKey.set(`${e.sourceNodeId}|${e.targetNodeId}|${e.type}`, e.id);
+    }
+
+    const handledEdgeKeys = new Set();
+    const affectedNodeIds = new Set();
+    for (let i = 0; i < selfLoops.length; i += 20) {
+      const chunk = selfLoops.slice(i, i + 20);
+      await Promise.all(
+        chunk.flatMap((edge) => {
+          affectedNodeIds.add(edge.sourceNodeId);
+          const eKey = `${edge.sourceNodeId}|${edge.targetNodeId}|${edge.type}`;
+          const ops = [
+            engine.kvDelete("mem:graph:edges", edge.id),
+            engine.kvDelete("mem:graph:edge-history", edge.id).catch(() => {})
+          ];
+          if (!handledEdgeKeys.has(eKey)) {
+            handledEdgeKeys.add(eKey);
+            const replacementId = survivingByEdgeKey.get(eKey);
+            if (replacementId) {
+              ops.push(engine.kvSet("mem:graph:edge-key", eKey, replacementId));
+            } else {
+              ops.push(engine.kvDelete("mem:graph:edge-key", eKey).catch(() => {}));
+            }
+          }
+          return ops;
+        })
+      );
+    }
+
+    const finalDegMap = new Map();
+    for (const e of remainingEdges) {
+      if (e.stale) continue;
+      finalDegMap.set(e.sourceNodeId, (finalDegMap.get(e.sourceNodeId) || 0) + 1);
+      finalDegMap.set(e.targetNodeId, (finalDegMap.get(e.targetNodeId) || 0) + 1);
+    }
+    const affectedList = Array.from(affectedNodeIds);
+    for (let i = 0; i < affectedList.length; i += 24) {
+      const batch = affectedList.slice(i, i + 24);
+      await Promise.all(
+        batch.map((nodeId) =>
+          engine.kvSet("mem:graph:node-degree", nodeId, finalDegMap.get(nodeId) || 0)
+        )
+      );
+    }
+    if (control) {
+      await engine.kvSet("mem:graph:retrieval-control", "current", control);
+    }
+    if (!skipSnapshot) {
+      await rebuildFn(secret);
+    }
+
+    return {
+      status: "self_loops_removed",
+      version: VERSION,
+      dryRun: false,
+      selfLoopsFound: selfLoops.length,
+      removedCount: selfLoops.length,
+      affectedNodesCount: affectedNodeIds.size,
+      graveyardEntriesWritten: selfLoops.length,
+      graveyardFile: graveyardPath
+    };
+  } finally {
+    if (ownsEngine && engine?.worker?.shutdown) {
+      await engine.worker.shutdown().catch(() => {});
+    }
+  }
+}
+
 function pickBalancedInViewAnchor(node, pool, projectedDegree, domainId, rrIndex) {
   const sameDomain = pool.filter(
     (a) =>
@@ -4407,44 +4655,94 @@ function pickBalancedInViewAnchor(node, pool, projectedDegree, domainId, rrIndex
 async function runBeautify(secret, options = {}) {
   const quiet = Boolean(options.quiet);
   const skipLock = Boolean(options.skipLock);
-  if (!quiet) console.log("🎨 [Beautify] Analyzing graph topology and thematic clusters...");
-  applySystemAndRamPatches({ tuneRamEnv: false });
+  const forceViewLinks = Boolean(options.forceViewLinks);
+  const lockPath = options.maintenanceLockPath || MAINTENANCE_LOCK_PATH;
+  const queryGraphFn = options.queryGraphFn || ((s) => queryGraph(s));
+  const applyDirectXmlLinksFn = options.applyDirectXmlLinksFn || applyDirectXmlLinks;
+  const rebuildSnapshotFn = options.rebuildSnapshotFn || rebuildSnapshot;
+  const applyPatchesFn = options.applyPatchesFn || applySystemAndRamPatches;
 
-  const autoLocked = !skipLock && !fs.existsSync(MAINTENANCE_LOCK_PATH);
+  if (!quiet) console.log("🎨 [Beautify] Analyzing graph topology and thematic clusters...");
+  applyPatchesFn({ tuneRamEnv: false });
+
+  const autoLocked = !skipLock && !fs.existsSync(lockPath);
   if (autoLocked) {
     try {
+      fs.mkdirSync(path.dirname(lockPath), { recursive: true });
       fs.writeFileSync(
-        MAINTENANCE_LOCK_PATH,
+        lockPath,
         JSON.stringify({ lockedAt: new Date().toISOString(), auto: true, op: "beautify" })
       );
       if (!quiet) console.log("🔒 [Maintenance Lock] Auto-locked background graph extraction");
     } catch {}
   }
 
-  try {
-    const { nodes, edges, unlinked } = await queryGraph(secret);
-    const nodeById = new Map(nodes.map((n) => [n.id, n]));
-    const inViewIds = new Set(nodes.map((n) => n.id));
-    const projectedDegree = new Map();
-    const annotatedNodes = [];
+  const ownsEngine = !options.engine;
+  const engine = options.engine || (await createGraphKvEngine("graph-linker-beautify"));
 
-    for (let idx = 0; idx < nodes.length; idx++) {
-      const n = nodes[idx];
-      projectedDegree.set(n.id, n.degree || 0);
-      annotatedNodes.push({ ...n, _viewIdx: idx, _domainId: classifyNodeDomain(n).id });
+  try {
+    const [initialView, allNodesRaw, allEdgesRaw] = await Promise.all([
+      queryGraphFn(secret),
+      engine.kvList("mem:graph:nodes"),
+      engine.kvList("mem:graph:edges")
+    ]);
+    const nodes = initialView.nodes || [];
+    const edges = initialView.edges || [];
+    const unlinked = initialView.unlinked || [];
+    const nodeById = new Map(nodes.map((n) => [n.id, n]));
+
+    const allNodes = (allNodesRaw || []).filter((n) => n && n.id && n.name);
+    const allEdges = (allEdgesRaw || []).filter((e) => e && e.id);
+
+    const globalDeg = new Map();
+    for (const e of allEdges) {
+      if (e.sourceNodeId === e.targetNodeId) continue;
+      if (e.sourceNodeId) globalDeg.set(e.sourceNodeId, (globalDeg.get(e.sourceNodeId) || 0) + 1);
+      if (e.targetNodeId) globalDeg.set(e.targetNodeId, (globalDeg.get(e.targetNodeId) || 0) + 1);
     }
 
-    const healthyAnchors = annotatedNodes.filter(
-      (n) => !isTransientScratchNode(n) && (n.degree || 0) >= 1 && (projectedDegree.get(n.id) || 0) < 20
-    );
-    const inViewAnchors =
-      healthyAnchors.length >= 12
-        ? healthyAnchors
-        : annotatedNodes.filter(
-            (n) => !isTransientScratchNode(n) && (projectedDegree.get(n.id) || 0) < 24
-          );
+    const projectedDegree = new Map(globalDeg);
+    for (const n of nodes) {
+      if (!projectedDegree.has(n.id)) projectedDegree.set(n.id, n.degree || 0);
+    }
 
-    const rels = [];
+    const connectedNodes = [];
+    const obsToNodes = new Map();
+    const isolatedNodes = [];
+    for (let idx = 0; idx < allNodes.length; idx++) {
+      const n = allNodes[idx];
+      const deg = globalDeg.get(n.id) || 0;
+      const domainId = classifyNodeDomain(n).id;
+      const annotated = { ...n, _viewIdx: idx, _domainId: domainId };
+      if (deg >= 1) {
+        if (!isTransientScratchNode(n)) {
+          connectedNodes.push(annotated);
+          for (const obsId of n.sourceObservationIds || []) {
+            if (!obsToNodes.has(obsId)) obsToNodes.set(obsId, new Set());
+            obsToNodes.get(obsId).add(annotated);
+          }
+        }
+      } else {
+        const clean = normalizeSoftHyphens(unescapeXml(n.name));
+        if (
+          clean &&
+          !isTransientScratchNode(n) &&
+          !HALLUCINATION_REGEX.test(clean) &&
+          !(CJK_REGEX.test(clean) && !CJK_CANONICAL_MAP.has(clean))
+        ) {
+          isolatedNodes.push(annotated);
+        }
+      }
+    }
+
+    const clusterCounts = {};
+    for (const d of THEMATIC_DOMAINS) clusterCounts[d.id] = 0;
+    const matchBreakdown = {
+      shared_observation: 0,
+      same_domain_token_overlap: 0,
+      domain_anchor_fallback: 0
+    };
+
     const existingPairSet = new Set(
       edges.map((e) => {
         const s = nodeById.get(e.sourceNodeId);
@@ -4453,6 +4751,7 @@ async function runBeautify(secret, options = {}) {
       })
     );
 
+    const bridgeRels = [];
     const inViewByName = new Map(nodes.map((n) => [`${n.type}|${n.name}`, n]));
     const inViewAnyTypeByName = new Map(nodes.map((n) => [n.name, n]));
     for (const bridge of INTER_CLUSTER_BRIDGES) {
@@ -4466,7 +4765,7 @@ async function runBeautify(secret, options = {}) {
       const pair1 = `${sNode.name}|${tNode.name}`;
       const pair2 = `${tNode.name}|${sNode.name}`;
       if (!existingPairSet.has(pair1) && !existingPairSet.has(pair2)) {
-        rels.push({
+        bridgeRels.push({
           source: sNode.name,
           sourceType: sNode.type,
           target: tNode.name,
@@ -4479,196 +4778,182 @@ async function runBeautify(secret, options = {}) {
       }
     }
 
-    const clusterCounts = {};
-    for (const d of THEMATIC_DOMAINS) clusterCounts[d.id] = 0;
-
-    if (!quiet) {
-      console.log(
-        `🎨 [Beautify] Semantic linking ${unlinked.length} unlinked nodes to balanced in-view anchors...`
-      );
-    }
-
-    for (let i = 0; i < unlinked.length; i++) {
-      const node = unlinked[i];
-      const domain = classifyNodeDomain(node);
+    const isolatedRels = [];
+    for (const iso of isolatedNodes) {
+      const domain = classifyNodeDomain(iso);
       clusterCounts[domain.id] = (clusterCounts[domain.id] || 0) + 1;
-
-      const targetAnchor = pickBalancedInViewAnchor(
-        node,
-        inViewAnchors,
+      const pick = pickAnchorForIsolatedNode(
+        iso,
+        connectedNodes,
+        obsToNodes,
         projectedDegree,
-        domain.id,
-        i
+        domain
       );
-
+      const targetAnchor = pick?.anchor;
       if (
         targetAnchor &&
-        (node.name !== targetAnchor.name || node.type !== targetAnchor.type)
+        (iso.name !== targetAnchor.name || iso.type !== targetAnchor.type)
       ) {
-        const relType = determineSemanticRelation(node);
-        rels.push({
-          source: node.name,
-          sourceType: node.type,
+        isolatedRels.push({
+          source: iso.name,
+          sourceType: iso.type,
           target: targetAnchor.name,
           targetType: targetAnchor.type,
-          type: relType
+          type: pick.type || "related_to",
+          weight: pick.weight ?? 0.35
         });
-        projectedDegree.set(node.id, (projectedDegree.get(node.id) || 0) + 1);
-        projectedDegree.set(
-          targetAnchor.id,
-          (projectedDegree.get(targetAnchor.id) || 0) + 1
-        );
+        matchBreakdown[pick.matchReason] = (matchBreakdown[pick.matchReason] || 0) + 1;
+        projectedDegree.set(iso.id, (projectedDegree.get(iso.id) || 0) + 1);
+        if (targetAnchor.id) {
+          projectedDegree.set(
+            targetAnchor.id,
+            (projectedDegree.get(targetAnchor.id) || 0) + 1
+          );
+        }
       }
     }
 
-    if (rels.length > 0) {
-      if (!quiet) {
-        console.log(
-          `🎨 [Beautify] Injecting ${rels.length} balanced in-view relationships via DIRECT_GRAPH_XML...`
-        );
-      }
-      const BATCH_SIZE = 25;
-      let added = 0;
-      for (let i = 0; i < rels.length; i += BATCH_SIZE) {
-        const chunk = rels.slice(i, i + BATCH_SIZE);
-        const extractRes = await applyDirectXmlLinks(secret, [], chunk);
-        added += extractRes.edgesAdded || 0;
-      }
-      if (!quiet) console.log(`🎨 [Beautify] Graph extraction completed: +${added} edges.`);
-      await rebuildSnapshot(secret);
-    }
-
-    for (let sweep = 0; sweep < 5; sweep++) {
-      const current = await queryGraph(secret);
-      if (current.unlinked.length === 0) break;
-      if (!quiet) {
-        console.log(
-          `🎨 [Beautify Sweep ${sweep + 1}] Linking ${
-            current.unlinked.length
-          } newly surfaced boundary nodes...`
-        );
-      }
-      const sweepProj = new Map(current.nodes.map((n) => [n.id, n.degree || 0]));
-      const sweepList = current.nodes.map((n, idx) => ({
+    const viewRels = [];
+    if (forceViewLinks) {
+      const annotatedViewNodes = nodes.map((n, idx) => ({
         ...n,
         _viewIdx: idx,
         _domainId: classifyNodeDomain(n).id
       }));
-      const sweepHealthy = sweepList.filter(
-        (a) => !isTransientScratchNode(a) && (a.degree || 0) >= 1 && (a.degree || 0) < 20
+      const healthyAnchors = annotatedViewNodes.filter(
+        (n) =>
+          !isTransientScratchNode(n) &&
+          (n.degree || 0) >= 1 &&
+          (projectedDegree.get(n.id) || 0) < 20
       );
-      const anchorPool = sweepHealthy.length
-        ? sweepHealthy
-        : sweepList.filter((a) => !isTransientScratchNode(a));
-      const sweepRels = [];
-      for (let i = 0; i < current.unlinked.length; i++) {
-        const u = current.unlinked[i];
-        const domain = classifyNodeDomain(u);
-        const anchor = pickBalancedInViewAnchor(u, anchorPool, sweepProj, domain.id, i);
-        if (anchor && (u.name !== anchor.name || u.type !== anchor.type)) {
-          sweepRels.push({
-            source: u.name,
-            sourceType: u.type,
-            target: anchor.name,
-            targetType: anchor.type,
-            type: determineSemanticRelation(u)
+      const inViewAnchors =
+        healthyAnchors.length >= 12
+          ? healthyAnchors
+          : annotatedViewNodes.filter(
+              (n) => !isTransientScratchNode(n) && (projectedDegree.get(n.id) || 0) < 24
+            );
+      for (let i = 0; i < unlinked.length; i++) {
+        const node = unlinked[i];
+        if ((projectedDegree.get(node.id) || 0) === 0) continue;
+        const domain = classifyNodeDomain(node);
+        clusterCounts[domain.id] = (clusterCounts[domain.id] || 0) + 1;
+        const targetAnchor = pickBalancedInViewAnchor(
+          node,
+          inViewAnchors,
+          projectedDegree,
+          domain.id,
+          i
+        );
+        if (
+          targetAnchor &&
+          (node.name !== targetAnchor.name || node.type !== targetAnchor.type)
+        ) {
+          viewRels.push({
+            source: node.name,
+            sourceType: node.type,
+            target: targetAnchor.name,
+            targetType: targetAnchor.type,
+            type: "related_to",
+            weight: 0.35
           });
-          sweepProj.set(u.id, (sweepProj.get(u.id) || 0) + 1);
-          sweepProj.set(anchor.id, (sweepProj.get(anchor.id) || 0) + 1);
+          projectedDegree.set(node.id, (projectedDegree.get(node.id) || 0) + 1);
+          projectedDegree.set(
+            targetAnchor.id,
+            (projectedDegree.get(targetAnchor.id) || 0) + 1
+          );
         }
       }
-      if (!sweepRels.length) break;
-      const BATCH_SIZE = 25;
-      for (let i = 0; i < sweepRels.length; i += BATCH_SIZE) {
-        await applyDirectXmlLinks(secret, [], sweepRels.slice(i, i + BATCH_SIZE));
-      }
-      await rebuildSnapshot(secret);
     }
 
-    // Link globally isolated (globalDeg === 0) non-scratch nodes OUTSIDE top-500 view to out-of-view domain hubs
-    let globalIsolatedBefore = 0;
+    const globalIsolatedBefore = isolatedNodes.length;
     let globalIsolatedLinked = 0;
-    let engine = null;
-    try {
-      engine = await createGraphKvEngine("graph-linker-beautify-global");
-      const [allNodesRaw, allEdgesRaw] = await Promise.all([
-        engine.kvList("mem:graph:nodes"),
-        engine.kvList("mem:graph:edges")
-      ]);
-      const allNodes = (allNodesRaw || []).filter((n) => n && n.id && n.name);
-      const allEdges = (allEdgesRaw || []).filter((e) => e && e.id);
-      const globalDeg = new Map();
-      for (const e of allEdges) {
-        globalDeg.set(e.sourceNodeId, (globalDeg.get(e.sourceNodeId) || 0) + 1);
-        globalDeg.set(e.targetNodeId, (globalDeg.get(e.targetNodeId) || 0) + 1);
+    const totalRelsCount = bridgeRels.length + isolatedRels.length + viewRels.length;
+
+    if (totalRelsCount > 0) {
+      if (!quiet) {
+        console.log(
+          `🎨 [Beautify] Injecting ${totalRelsCount} semantic relationships (${isolatedRels.length} isolated, ${bridgeRels.length} bridges, ${viewRels.length} view-forced)...`
+        );
       }
+      const BATCH_SIZE = 25;
+      for (let i = 0; i < bridgeRels.length; i += BATCH_SIZE) {
+        await applyDirectXmlLinksFn(secret, [], bridgeRels.slice(i, i + BATCH_SIZE));
+      }
+      for (let i = 0; i < isolatedRels.length; i += BATCH_SIZE) {
+        const res = await applyDirectXmlLinksFn(secret, [], isolatedRels.slice(i, i + BATCH_SIZE));
+        globalIsolatedLinked += res?.edgesAdded || 0;
+      }
+      for (let i = 0; i < viewRels.length; i += BATCH_SIZE) {
+        await applyDirectXmlLinksFn(secret, [], viewRels.slice(i, i + BATCH_SIZE));
+      }
+      await rebuildSnapshotFn(secret);
+    }
 
-      const outOfViewIsolated = allNodes.filter((n) => {
-        if (inViewIds.has(n.id)) return false;
-        if ((globalDeg.get(n.id) || 0) !== 0) return false;
-        const clean = normalizeSoftHyphens(unescapeXml(n.name));
-        if (!clean || isTransientScratchNode(n) || HALLUCINATION_REGEX.test(clean)) return false;
-        if (CJK_REGEX.test(clean) && !CJK_CANONICAL_MAP.has(clean)) return false;
-        return true;
-      });
-      globalIsolatedBefore = outOfViewIsolated.length;
-
-      if (outOfViewIsolated.length > 0) {
-        const outHubs = allNodes
-          .filter((n) => {
-            if (inViewIds.has(n.id)) return false;
-            const d = globalDeg.get(n.id) || 0;
-            return !isTransientScratchNode(n) && d >= 1 && d <= 22;
-          })
-          .map((n, idx) => ({
-            ...n,
-            _viewIdx: idx,
-            _domainId: classifyNodeDomain(n).id
-          }));
-        const outProj = new Map(outHubs.map((h) => [h.id, globalDeg.get(h.id) || 0]));
-        const globalRels = [];
-        for (let i = 0; i < outOfViewIsolated.length; i++) {
-          const iso = outOfViewIsolated[i];
-          const domain = classifyNodeDomain(iso);
-          let anchor = pickBalancedInViewAnchor(iso, outHubs, outProj, domain.id, i);
-          if (!anchor && domain.anchor && domain.anchor.name !== iso.name) {
-            anchor = domain.anchor;
-          }
-          if (anchor && (iso.name !== anchor.name || iso.type !== anchor.type)) {
-            globalRels.push({
-              source: iso.name,
-              sourceType: iso.type,
+    if (forceViewLinks) {
+      for (let sweep = 0; sweep < 5; sweep++) {
+        const current = await queryGraphFn(secret);
+        const curUnlinked = current.unlinked || [];
+        if (curUnlinked.length === 0) break;
+        const curNodes = current.nodes || [];
+        const sweepProj = new Map(curNodes.map((n) => [n.id, n.degree || 0]));
+        const sweepList = curNodes.map((n, idx) => ({
+          ...n,
+          _viewIdx: idx,
+          _domainId: classifyNodeDomain(n).id
+        }));
+        const sweepHealthy = sweepList.filter(
+          (a) => !isTransientScratchNode(a) && (a.degree || 0) >= 1 && (a.degree || 0) < 20
+        );
+        const anchorPool = sweepHealthy.length
+          ? sweepHealthy
+          : sweepList.filter((a) => !isTransientScratchNode(a));
+        const sweepRels = [];
+        for (let i = 0; i < curUnlinked.length; i++) {
+          const u = curUnlinked[i];
+          const domain = classifyNodeDomain(u);
+          const anchor = pickBalancedInViewAnchor(u, anchorPool, sweepProj, domain.id, i);
+          if (anchor && (u.name !== anchor.name || u.type !== anchor.type)) {
+            sweepRels.push({
+              source: u.name,
+              sourceType: u.type,
               target: anchor.name,
               targetType: anchor.type,
-              type: determineSemanticRelation(iso)
+              type: "related_to",
+              weight: 0.35
             });
-            if (anchor.id) outProj.set(anchor.id, (outProj.get(anchor.id) || 0) + 1);
+            sweepProj.set(u.id, (sweepProj.get(u.id) || 0) + 1);
+            sweepProj.set(anchor.id, (sweepProj.get(anchor.id) || 0) + 1);
           }
         }
-        if (globalRels.length > 0) {
-          const BATCH_SIZE = 25;
-          for (let i = 0; i < globalRels.length; i += BATCH_SIZE) {
-            const res = await applyDirectXmlLinks(secret, [], globalRels.slice(i, i + BATCH_SIZE));
-            globalIsolatedLinked += res.edgesAdded || 0;
-          }
-          await rebuildSnapshot(secret);
+        if (!sweepRels.length) break;
+        const BATCH_SIZE = 25;
+        for (let i = 0; i < sweepRels.length; i += BATCH_SIZE) {
+          await applyDirectXmlLinksFn(secret, [], sweepRels.slice(i, i + BATCH_SIZE));
         }
-      }
-    } catch (err) {
-      if (!quiet) console.warn("⚠️ [Beautify] Global isolated pass skipped:", err?.message || err);
-    } finally {
-      if (engine?.worker?.shutdown) {
-        await engine.worker.shutdown().catch(() => {});
+        await rebuildSnapshotFn(secret);
       }
     }
 
-    const final = await queryGraph(secret);
+    const final = totalRelsCount > 0 || forceViewLinks ? await queryGraphFn(secret) : initialView;
+    const finalNodes = final.nodes || [];
+    const finalEdges = final.edges || [];
+    const finalUnlinked = final.unlinked || [];
+    const finalDegrees = final.degrees || {};
+
+    let trulyIsolatedViewCount = 0;
+    for (const u of finalUnlinked) {
+      if ((projectedDegree.get(u.id) || 0) === 0) {
+        trulyIsolatedViewCount += 1;
+      }
+    }
+    const viewOnlyUnlinkedCount = Math.max(0, finalUnlinked.length - trulyIsolatedViewCount);
+
     const edgeTypeCounts = {};
-    for (const e of final.edges) {
+    for (const e of finalEdges) {
       edgeTypeCounts[e.type] = (edgeTypeCounts[e.type] || 0) + 1;
     }
 
-    const degValues = Object.values(final.degrees);
+    const degValues = Object.values(finalDegrees);
     const maxDeg = degValues.length ? Math.max(...degValues) : 0;
     const avgDeg = degValues.length
       ? (degValues.reduce((a, b) => a + b, 0) / degValues.length).toFixed(1)
@@ -4677,14 +4962,18 @@ async function runBeautify(secret, options = {}) {
     const report = {
       status: "beautified",
       version: VERSION,
-      unlinkedCount: final.unlinked.length,
+      forceViewLinks,
+      unlinkedCount: finalUnlinked.length,
+      trulyIsolatedViewCount,
+      viewOnlyUnlinkedCount,
       sparseWarningActive:
-        final.unlinked.length > Math.floor(final.nodes.length * 0.1),
-      viewNodes: final.nodes.length,
-      viewEdges: final.edges.length,
+        finalUnlinked.length > Math.floor(finalNodes.length * 0.1),
+      viewNodes: finalNodes.length,
+      viewEdges: finalEdges.length,
       truncated: Boolean(final.data?.truncated),
       globalIsolatedBefore,
       globalIsolatedLinked,
+      matchBreakdown,
       maxDegree: maxDeg,
       avgDegree: avgDeg,
       clusters: THEMATIC_DOMAINS.map((d) => ({
@@ -4699,9 +4988,12 @@ async function runBeautify(secret, options = {}) {
     }
     return report;
   } finally {
-    if (autoLocked && fs.existsSync(MAINTENANCE_LOCK_PATH)) {
+    if (ownsEngine && engine?.worker?.shutdown) {
+      await engine.worker.shutdown().catch(() => {});
+    }
+    if (autoLocked && fs.existsSync(lockPath)) {
       try {
-        fs.unlinkSync(MAINTENANCE_LOCK_PATH);
+        fs.unlinkSync(lockPath);
         if (!quiet) console.log("🔓 [Maintenance Lock] Auto-unlocked background graph extraction");
       } catch {}
     }
@@ -4710,9 +5002,8 @@ async function runBeautify(secret, options = {}) {
 
 /**
  * Closed-loop routine maintenance (--maintain):
- * acquire lock -> dedup -> auto-safe merges -> beautify -> budget compaction
- * -> post-compact beautify sweep -> reclaim-dead -> optional graveyard compact
- * -> try/finally release lock -> mandatory --verify-json --strict.
+ * acquire lock -> dedup -> remove self-loops -> auto-safe merges -> beautify (only globalDeg===0 unless --force-view-links)
+ * -> budget compaction -> reclaim-dead -> optional graveyard compact -> try/finally release lock -> --verify-json --strict.
  */
 async function runMaintainCycle(deps = {}, options = {}) {
   const secret = deps.secret ?? getSecret();
@@ -4737,11 +5028,13 @@ async function runMaintainCycle(deps = {}, options = {}) {
     ? Math.max(0, Number(options.graveyardDays))
     : 14;
   const strict = options.strict !== false;
+  const forceViewLinks = Boolean(options.forceViewLinks);
   const full = Boolean(options.full);
   const days = Number.isFinite(Number(options.days)) ? Number(options.days) : 14;
 
   const applyPatchesFn = deps.applyPatchesFn || applySystemAndRamPatches;
   const dedupFn = deps.dedupFn || executeDeduplication;
+  const removeSelfLoopsFn = deps.removeSelfLoopsFn || removeSelfLoopEdges;
   const beautifyFn = deps.beautifyFn || runBeautify;
   const queryGraphFn = deps.queryGraphFn || ((s) => queryGraph(s, 500, { baseUrl, fetchImpl }));
   const verifyFn = deps.verifyFn || runVerifyJson;
@@ -4758,7 +5051,7 @@ async function runMaintainCycle(deps = {}, options = {}) {
 
   try {
     if (dryRun) {
-      const [verifyBefore, budgetBefore, reclaimPreview] = await Promise.all([
+      const [verifyBefore, budgetBefore, reclaimPreview, selfLoopsPreview] = await Promise.all([
         verifyFn(
           { engine, secret, baseUrl, fetchImpl, maintenanceLockPath: lockPath },
           { strict, days }
@@ -4767,7 +5060,8 @@ async function runMaintainCycle(deps = {}, options = {}) {
           { engine, secret, baseUrl, queryGraph: queryGraphFn, fetch: fetchImpl },
           { targetMaxReads, limit }
         ),
-        reclaimFn(engine, { dryRun: true, graveyardPath, scanStateStoreFile: true })
+        reclaimFn(engine, { dryRun: true, graveyardPath, scanStateStoreFile: true }),
+        removeSelfLoopsFn({ engine }, { dryRun: true })
       ]);
       const autoSafeScan = autoSafe
         ? await autoSafeScanFn(
@@ -4790,7 +5084,10 @@ async function runMaintainCycle(deps = {}, options = {}) {
         version: VERSION,
         dryRun: true,
         strict,
+        forceViewLinks,
         targetMaxReads,
+        selfLoopsFound: selfLoopsPreview?.selfLoopsFound ?? 0,
+        globalDeg0Before: verifyBefore?.invariants?.globalDeg0Count ?? 0,
         verifyBefore,
         budgetBefore: {
           estimatedReads: budgetBefore.estimatedReads,
@@ -4809,6 +5106,7 @@ async function runMaintainCycle(deps = {}, options = {}) {
 
     let acquiredLock = false;
     let dedup = null;
+    let selfLoops = null;
     let autoSafeMerges = null;
     let beautifyPass1 = null;
     let compaction = null;
@@ -4827,6 +5125,11 @@ async function runMaintainCycle(deps = {}, options = {}) {
 
     try {
       dedup = await dedupFn(engine);
+
+      selfLoops = await removeSelfLoopsFn(
+        { engine, secret, baseUrl, graveyardPath, rebuildSnapshot: rebuildFn },
+        { dryRun: false, graveyardPath, skipSnapshot: true }
+      );
 
       if (autoSafe) {
         const autoSafeScan = await autoSafeScanFn(
@@ -4854,9 +5157,38 @@ async function runMaintainCycle(deps = {}, options = {}) {
         }
       }
 
-      const preBeautify = await queryGraphFn(secret);
-      if ((preBeautify.unlinked?.length || 0) > 0) {
-        beautifyPass1 = await beautifyFn(secret, { quiet: true, skipLock: true });
+      const [liveNodesRaw, liveEdgesRaw] = await Promise.all([
+        engine.kvList("mem:graph:nodes"),
+        engine.kvList("mem:graph:edges")
+      ]);
+      const liveNonSelfDeg = new Map();
+      for (const e of liveEdgesRaw || []) {
+        if (!e || !e.id || e.sourceNodeId === e.targetNodeId) continue;
+        if (e.sourceNodeId) liveNonSelfDeg.set(e.sourceNodeId, (liveNonSelfDeg.get(e.sourceNodeId) || 0) + 1);
+        if (e.targetNodeId) liveNonSelfDeg.set(e.targetNodeId, (liveNonSelfDeg.get(e.targetNodeId) || 0) + 1);
+      }
+      let globalDeg0Count = 0;
+      for (const n of liveNodesRaw || []) {
+        if (!n || !n.id || !n.name) continue;
+        if ((liveNonSelfDeg.get(n.id) || 0) !== 0) continue;
+        const clean = normalizeSoftHyphens(unescapeXml(n.name));
+        if (
+          clean &&
+          !isTransientScratchNode(n) &&
+          !HALLUCINATION_REGEX.test(clean) &&
+          !(CJK_REGEX.test(clean) && !CJK_CANONICAL_MAP.has(clean))
+        ) {
+          globalDeg0Count += 1;
+        }
+      }
+
+      if (globalDeg0Count > 0 || forceViewLinks) {
+        beautifyPass1 = await beautifyFn(secret, {
+          quiet: true,
+          skipLock: true,
+          engine,
+          forceViewLinks
+        });
       }
 
       const budgetMid = await budgetSimFn(
@@ -4881,12 +5213,26 @@ async function runMaintainCycle(deps = {}, options = {}) {
             graveyardPath
           }
         );
-        if ((compaction?.compactedCount || 0) > 0) {
+        if (forceViewLinks && (compaction?.compactedCount || 0) > 0) {
           const postCompact = await queryGraphFn(secret);
           if ((postCompact.unlinked?.length || 0) > 0) {
-            beautifySweep = await beautifyFn(secret, { quiet: true, skipLock: true });
+            beautifySweep = await beautifyFn(secret, {
+              quiet: true,
+              skipLock: true,
+              engine,
+              forceViewLinks
+            });
           }
         }
+      }
+
+      if (
+        (selfLoops?.removedCount || 0) > 0 &&
+        !autoSafeMerges &&
+        !beautifyPass1 &&
+        !(compaction?.compactedCount > 0)
+      ) {
+        await rebuildFn(secret);
       }
 
       reclaimDead = await reclaimFn(engine, {
@@ -4929,10 +5275,12 @@ async function runMaintainCycle(deps = {}, options = {}) {
       version: VERSION,
       dryRun: false,
       strict,
+      forceViewLinks,
       targetMaxReads,
       lockReleased: !fs.existsSync(lockPath),
       steps: {
         dedup,
+        selfLoops,
         autoSafeMerges,
         beautifyPass1,
         compaction: compactionSummary,
@@ -5061,7 +5409,15 @@ function toFiniteIntOrNegativeOne(value) {
  */
 function evaluateVerifyInvariants(metrics, strict = false) {
   const unlinkedCount = toFiniteIntOrNegativeOne(metrics?.unlinkedCount);
+  const hasTrulyIsolated = typeof metrics?.trulyIsolatedViewCount === "number";
+  const trulyIsolatedViewCount = hasTrulyIsolated
+    ? toFiniteIntOrNegativeOne(metrics.trulyIsolatedViewCount)
+    : unlinkedCount;
   const globalDeg0Count = toFiniteIntOrNegativeOne(metrics?.globalDeg0Count);
+  const selfLoopCount =
+    typeof metrics?.selfLoopCount === "number"
+      ? toFiniteIntOrNegativeOne(metrics.selfLoopCount)
+      : 0;
   const incompleteRecords = toFiniteIntOrNegativeOne(metrics?.incompleteRecords);
   const auditReducible = toFiniteIntOrNegativeOne(metrics?.auditReducible);
   const truncated = Boolean(metrics?.truncated);
@@ -5072,7 +5428,9 @@ function evaluateVerifyInvariants(metrics, strict = false) {
 
   const checks = {
     viewLinked: unlinkedCount === 0,
+    noTrulyIsolatedInView: trulyIsolatedViewCount === 0,
     globalConnected: globalDeg0Count === 0,
+    noSelfLoops: selfLoopCount === 0,
     indexComplete: incompleteRecords === 0,
     auditClean: auditReducible === 0,
     untruncated: !truncated,
@@ -5081,8 +5439,9 @@ function evaluateVerifyInvariants(metrics, strict = false) {
   };
 
   const verified =
-    checks.viewLinked &&
+    checks.noTrulyIsolatedInView &&
     checks.globalConnected &&
+    checks.noSelfLoops &&
     checks.indexComplete &&
     checks.auditClean &&
     checks.strictBudgetOk;
@@ -5091,7 +5450,7 @@ function evaluateVerifyInvariants(metrics, strict = false) {
 }
 
 /**
- * Non-destructive v4.4 verification gate (--verify-json [--strict]).
+ * Non-destructive v4.5.3 verification gate (--verify-json [--strict]).
  */
 async function runVerifyJson(deps = {}, options = {}) {
   const secret = deps.secret ?? getSecret();
@@ -5125,14 +5484,34 @@ async function runVerifyJson(deps = {}, options = {}) {
         : Promise.resolve(null)
     ]);
 
+    const nonSelfDeg = new Map();
+    let selfLoopCount = 0;
+    for (const e of audit.allEdges || []) {
+      if (!e) continue;
+      if (e.sourceNodeId && e.sourceNodeId === e.targetNodeId) {
+        selfLoopCount += 1;
+        continue;
+      }
+      if (e.sourceNodeId) nonSelfDeg.set(e.sourceNodeId, (nonSelfDeg.get(e.sourceNodeId) || 0) + 1);
+      if (e.targetNodeId) nonSelfDeg.set(e.targetNodeId, (nonSelfDeg.get(e.targetNodeId) || 0) + 1);
+    }
+
     let globalDeg0Count = 0;
     for (const node of audit.allNodes || []) {
-      if ((audit.degreeMap.get(node.id) || 0) === 0) {
+      if ((nonSelfDeg.get(node.id) || 0) === 0) {
         globalDeg0Count += 1;
       }
     }
 
     const unlinkedCount = graphState.unlinked.length;
+    let trulyIsolatedViewCount = 0;
+    for (const u of graphState.unlinked || []) {
+      if ((nonSelfDeg.get(u.id) || 0) === 0) {
+        trulyIsolatedViewCount += 1;
+      }
+    }
+    const viewOnlyUnlinkedCount = Math.max(0, unlinkedCount - trulyIsolatedViewCount);
+
     const incompleteRecords = toFiniteIntOrNegativeOne(
       indexData?.incompleteRecords ?? indexData?.control?.incompleteRecords
     );
@@ -5161,7 +5540,9 @@ async function runVerifyJson(deps = {}, options = {}) {
     const { verified, checks } = evaluateVerifyInvariants(
       {
         unlinkedCount,
+        trulyIsolatedViewCount,
         globalDeg0Count,
+        selfLoopCount,
         incompleteRecords,
         auditReducible,
         truncated,
@@ -5176,7 +5557,10 @@ async function runVerifyJson(deps = {}, options = {}) {
       strict,
       invariants: {
         unlinkedCount,
+        trulyIsolatedViewCount,
+        viewOnlyUnlinkedCount,
         globalDeg0Count,
+        selfLoopCount,
         incompleteRecords,
         auditReducible,
         truncated,
@@ -5256,6 +5640,7 @@ async function main() {
     "--verify-json",
     "--audit",
     "--dedup",
+    "--clean-self-loops",
     "--rename",
     "--prune",
     "--restore",
@@ -5292,6 +5677,7 @@ async function main() {
     "--status",
     "--audit",
     "--dedup",
+    "--clean-self-loops",
     "--restore",
     "--reclaim-dead",
     "--graveyard-compact",
@@ -5378,6 +5764,7 @@ async function main() {
       const compactGraveyard = args.includes("--compact-graveyard");
       const graveyardDays = parseFlagNumber(args, "--graveyard-days", 14);
       const strict = !args.includes("--no-strict");
+      const forceViewLinks = args.includes("--force-view-links");
       const full = args.includes("--full");
       const days = parseFlagNumber(args, "--days", 14);
       const minAutoScore = parseFlagNumber(args, "--min-score", 0.65);
@@ -5392,6 +5779,7 @@ async function main() {
           compactGraveyard,
           graveyardDays,
           strict,
+          forceViewLinks,
           full,
           days,
           minAutoScore
@@ -5492,6 +5880,17 @@ async function main() {
       process.exit(0);
     }
 
+  if (mode === "--clean-self-loops") {
+    const dryRun = args.includes("--dry-run");
+    const report = await removeSelfLoopEdges(
+      { secret, baseUrl: BASE_URL, graveyardPath: GRAVEYARD_PATH, rebuildSnapshot },
+      { dryRun, graveyardPath: GRAVEYARD_PATH }
+    );
+    emitJsonOutput(report, minifyOutput);
+    restoreConsole();
+    process.exit(0);
+  }
+
     if (mode === "--dedup") {
       applySystemAndRamPatches({ tuneRamEnv: false });
       const engine = await createGraphKvEngine("graph-linker-dedup");
@@ -5539,6 +5938,17 @@ async function main() {
       restoreConsole();
       process.exit(0);
     }
+
+  if (mode === "--clean-self-loops") {
+    const dryRun = args.includes("--dry-run");
+    const report = await removeSelfLoopEdges(
+      { secret, baseUrl: BASE_URL, graveyardPath: GRAVEYARD_PATH, rebuildSnapshot },
+      { dryRun, graveyardPath: GRAVEYARD_PATH }
+    );
+    emitJsonOutput(report, minifyOutput);
+    restoreConsole();
+    process.exit(0);
+  }
 
   if (mode === "--rename") {
     applySystemAndRamPatches({ tuneRamEnv: false });
@@ -5608,7 +6018,13 @@ async function main() {
   }
 
   if (mode === "--beautify") {
-    await runBeautify(secret);
+    const report = await runBeautify(secret, {
+      quiet: quietMode,
+      forceViewLinks: args.includes("--force-view-links")
+    });
+    if (quietMode) {
+      emitJsonOutput(report, minifyOutput);
+    }
     restoreConsole();
     process.exit(0);
   }
@@ -6069,6 +6485,9 @@ export {
   determineSemanticRelation,
   pickSemanticAnchor,
   pickBalancedInViewAnchor,
+  pickAnchorForIsolatedNode,
+  removeSelfLoopEdges,
+  runBeautify,
   applyDirectXmlLinks,
   rebuildSnapshot,
   parseFlagNumber,

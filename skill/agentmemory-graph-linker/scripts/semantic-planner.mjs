@@ -22,7 +22,7 @@ import {
   triggerSnapshotRebuild as compactorRebuildSnapshot
 } from "./edge-compactor.mjs";
 
-export const PLANNER_VERSION = "4.5.2";
+export const PLANNER_VERSION = "4.5.3";
 
 const HOME = os.homedir();
 const DEFAULT_AGENTMEMORY_DIR =

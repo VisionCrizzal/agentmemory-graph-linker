@@ -35,6 +35,9 @@ import {
   buildDeduplicationPlan,
   classifyNodeDomain,
   determineSemanticRelation,
+  pickAnchorForIsolatedNode,
+  removeSelfLoopEdges,
+  runBeautify,
   applyDistContentPatches,
   inspectAndHealLogs,
   compactGraveyardFile,
@@ -168,8 +171,8 @@ test("classifyNodeDomain and determineSemanticRelation classify domains and rela
   );
 });
 
-test("evaluateVerifyInvariants and runVerifyJson enforce non-destructive v4.5.2 verification gates", async () => {
-  assert.equal(VERSION, "4.5.2");
+test("evaluateVerifyInvariants and runVerifyJson enforce non-destructive v4.5.3 verification gates", async () => {
+  assert.equal(VERSION, "4.5.3");
   // Backward-compatible fallback when budgetExhausted is omitted
   assert.equal(
     evaluateVerifyInvariants(
@@ -223,6 +226,55 @@ test("evaluateVerifyInvariants and runVerifyJson enforce non-destructive v4.5.2 
     ).verified,
     false
   );
+  const viewOnlyHealthy = evaluateVerifyInvariants(
+    {
+      unlinkedCount: 80,
+      trulyIsolatedViewCount: 0,
+      globalDeg0Count: 0,
+      selfLoopCount: 0,
+      incompleteRecords: 0,
+      auditReducible: 0,
+      truncated: true,
+      budgetExhausted: false
+    },
+    true
+  );
+  assert.equal(viewOnlyHealthy.verified, true);
+  assert.equal(viewOnlyHealthy.checks.viewLinked, false);
+  assert.equal(viewOnlyHealthy.checks.noTrulyIsolatedInView, true);
+  assert.equal(viewOnlyHealthy.checks.noSelfLoops, true);
+
+  const hasSelfLoop = evaluateVerifyInvariants(
+    {
+      unlinkedCount: 0,
+      trulyIsolatedViewCount: 0,
+      globalDeg0Count: 0,
+      selfLoopCount: 1,
+      incompleteRecords: 0,
+      auditReducible: 0,
+      truncated: false,
+      budgetExhausted: false
+    },
+    true
+  );
+  assert.equal(hasSelfLoop.verified, false);
+  assert.equal(hasSelfLoop.checks.noSelfLoops, false);
+
+  const hasTrulyIso = evaluateVerifyInvariants(
+    {
+      unlinkedCount: 1,
+      trulyIsolatedViewCount: 1,
+      globalDeg0Count: 0,
+      selfLoopCount: 0,
+      incompleteRecords: 0,
+      auditReducible: 0,
+      truncated: false,
+      budgetExhausted: false
+    },
+    true
+  );
+  assert.equal(hasTrulyIso.verified, false);
+  assert.equal(hasTrulyIso.checks.noTrulyIsolatedInView, false);
 
   const mockNodes = [
     { id: "n1", type: "project", name: "AgentMemory" },
@@ -289,8 +341,11 @@ test("evaluateVerifyInvariants and runVerifyJson enforce non-destructive v4.5.2 
     );
 
     assert.equal(report.status, "verified");
-    assert.equal(report.version, "4.5.2");
+    assert.equal(report.version, "4.5.3");
     assert.equal(report.invariants.unlinkedCount, 0);
+    assert.equal(report.invariants.trulyIsolatedViewCount, 0);
+    assert.equal(report.invariants.viewOnlyUnlinkedCount, 0);
+    assert.equal(report.invariants.selfLoopCount, 0);
     assert.equal(report.invariants.globalDeg0Count, 0);
     assert.equal(report.invariants.incompleteRecords, 0);
     assert.equal(report.invariants.auditReducible, 0);
@@ -326,7 +381,7 @@ test("evaluateVerifyInvariants and runVerifyJson enforce non-destructive v4.5.2 
   assert.equal(schema3Report.invariants.singleScopeBytes, 524288);
 });
 
-test("CLI --help prints v4.5.2 usage and unknown flags exit non-zero without touching live DB", async () => {
+test("CLI --help prints v4.5.3 usage and unknown flags exit non-zero without touching live DB", async () => {
   const isolatedDataDir = path.join(os.tmpdir(), `agm-isolated-${process.pid}`);
   const isolatedEnv = {
     ...process.env,
@@ -337,8 +392,10 @@ test("CLI --help prints v4.5.2 usage and unknown flags exit non-zero without tou
   const { stdout } = await execFileAsync(process.execPath, [GRAPH_LINKER_PATH, "--help"], {
     env: isolatedEnv
   });
-  assert.match(stdout, /AgentMemory Graph Linker v4\.5\.2/);
+  assert.match(stdout, /AgentMemory Graph Linker v4\.5\.3/);
   assert.match(stdout, /--maintain/);
+  assert.match(stdout, /--force-view-links/);
+  assert.match(stdout, /--clean-self-loops/);
   assert.match(stdout, /--verify-json/);
   assert.match(stdout, /--simulate-budget/);
   assert.match(stdout, /--compact-edges/);
@@ -362,7 +419,7 @@ test("CLI --help prints v4.5.2 usage and unknown flags exit non-zero without tou
     (err) => {
       assert.notEqual(err.code, 0);
       assert.match(err.stderr, /Unknown flag: --not-a-valid-flag/);
-      assert.match(err.stderr, /AgentMemory Graph Linker v4\.5\.2/);
+      assert.match(err.stderr, /AgentMemory Graph Linker v4\.5\.3/);
       return true;
     }
   );
@@ -1378,7 +1435,7 @@ test("v4.5 reclaimDeadRetrievalAndOrphanKeys and resolveRetrievalDataBinPaths ha
   }
 });
 
-test("v4.5.2 runMaintainCycle supports zero-mutation dry-run, closed-loop maintenance, post-compact beautify sweep, and finally lock release", async () => {
+test("v4.5.3 runMaintainCycle supports zero-mutation dry-run, closed-loop maintenance, selective beautify, and finally lock release", async () => {
   const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "agm-maintain-test-"));
   const lockPath = path.join(tmpDir, ".graph-linker-maintenance.lock");
   const graveyardPath = path.join(tmpDir, "graveyard.jsonl");
@@ -1394,10 +1451,18 @@ test("v4.5.2 runMaintainCycle supports zero-mutation dry-run, closed-loop mainte
       maintenanceLockPath: lockPath,
       applyPatchesFn: () => { liveMutatedCalls += 1; },
       dedupFn: async () => { liveMutatedCalls += 1; return {}; },
+      removeSelfLoopsFn: async (_d, opts) => {
+        if (!opts?.dryRun) liveMutatedCalls += 1;
+        return { status: opts?.dryRun ? "dry_run" : "clean", selfLoopsFound: 2, removedCount: 0 };
+      },
       mergePlanFn: async () => { liveMutatedCalls += 1; return {}; },
       beautifyFn: async () => { liveMutatedCalls += 1; return {}; },
       compactEdgesFn: async () => { liveMutatedCalls += 1; return {}; },
-      verifyFn: async () => ({ status: "verified", checks: { strictBudgetOk: true } }),
+      verifyFn: async () => ({
+        status: "verified",
+        invariants: { globalDeg0Count: 1 },
+        checks: { strictBudgetOk: true }
+      }),
       budgetSimFn: async () => ({
         estimatedReads: 3900,
         maxReads: 4096,
@@ -1422,8 +1487,11 @@ test("v4.5.2 runMaintainCycle supports zero-mutation dry-run, closed-loop mainte
       graveyardDays: 1
     });
     assert.equal(dryReport.status, "dry_run");
-    assert.equal(dryReport.version, "4.5.2");
+    assert.equal(dryReport.version, "4.5.3");
     assert.equal(dryReport.dryRun, true);
+    assert.equal(dryReport.forceViewLinks, false);
+    assert.equal(dryReport.selfLoopsFound, 2);
+    assert.equal(dryReport.globalDeg0Before, 1);
     assert.equal(dryReport.autoSafeCandidateCount, 1);
     assert.equal(dryReport.reclaimPreview.status, "dry_run");
     assert.equal(dryReport.graveyardPreview.status, "dry_run");
@@ -1431,6 +1499,7 @@ test("v4.5.2 runMaintainCycle supports zero-mutation dry-run, closed-loop mainte
     assert.equal(fs.existsSync(lockPath), false);
 
     let beautifyCalls = 0;
+    let lastBeautifyOpts = null;
     let verifySawLock = null;
     const callOrder = [];
     const liveDeps = {
@@ -1446,6 +1515,12 @@ test("v4.5.2 runMaintainCycle supports zero-mutation dry-run, closed-loop mainte
         assert.equal(fs.existsSync(lockPath), true, "lock must be held during dedup");
         return { mergedCount: 1 };
       },
+      removeSelfLoopsFn: async (_d, opts) => {
+        callOrder.push("selfLoops");
+        assert.equal(opts.dryRun, false);
+        assert.equal(opts.skipSnapshot, true);
+        return { status: "clean", selfLoopsFound: 0, removedCount: 0 };
+      },
       autoSafeScanFn: async () => ({
         autoSafePlan: [{ keep: "k1", merge: "m1" }]
       }),
@@ -1456,6 +1531,7 @@ test("v4.5.2 runMaintainCycle supports zero-mutation dry-run, closed-loop mainte
       queryGraphFn: async () => ({ unlinked: [{ id: "u_leaf" }] }),
       beautifyFn: async (_secret, opts) => {
         beautifyCalls += 1;
+        lastBeautifyOpts = opts;
         callOrder.push(`beautify_${beautifyCalls}`);
         assert.equal(opts.quiet, true);
         assert.equal(opts.skipLock, true);
@@ -1498,6 +1574,7 @@ test("v4.5.2 runMaintainCycle supports zero-mutation dry-run, closed-loop mainte
       }
     };
 
+    // Default run with 0 globalDeg0 nodes must skip beautify completely
     const liveReport = await runMaintainCycle(liveDeps, {
       dryRun: false,
       compactGraveyard: true,
@@ -1505,18 +1582,70 @@ test("v4.5.2 runMaintainCycle supports zero-mutation dry-run, closed-loop mainte
       targetMaxReads: 3750
     });
     assert.equal(liveReport.status, "maintained");
-    assert.equal(liveReport.version, "4.5.2");
+    assert.equal(liveReport.version, "4.5.3");
+    assert.equal(liveReport.forceViewLinks, false);
     assert.equal(liveReport.lockReleased, true);
+    assert.equal(liveReport.steps.selfLoops.status, "clean");
+    assert.equal(liveReport.steps.beautifyPass1, null);
+    assert.equal(liveReport.steps.beautifySweep, null);
     assert.equal(liveReport.steps.compaction.compactedCount, 3);
     assert.equal(liveReport.steps.compaction.estimatedReadsBefore, 4200);
     assert.equal(liveReport.steps.compaction.estimatedReadsAfter, 3800);
     assert.equal("compactedEdges" in liveReport.steps.compaction, false);
     assert.equal("hotHubsAfter" in liveReport.steps.compaction, false);
     assert.equal(verifySawLock, false, "maintenance lock must be released before final verification");
-    assert.equal(beautifyCalls, 2, "must sweep newly unlinked view nodes created by compaction");
+    assert.equal(beautifyCalls, 0);
     assert.deepEqual(callOrder, [
       "patches",
       "dedup",
+      "selfLoops",
+      "autoSafeMerges",
+      "compactEdges",
+      "reclaim",
+      "graveyardCompact",
+      "verify"
+    ]);
+    assert.equal(fs.existsSync(lockPath), false);
+
+    // Run WITH a genuinely isolated globalDeg===0 node calls beautifyPass1 once with forceViewLinks: false
+    beautifyCalls = 0;
+    const isolatedEngine = {
+      async kvList(bucket) {
+        if (bucket === "mem:graph:nodes") {
+          return [{ id: "iso_1", type: "concept", name: "IsolatedNode" }];
+        }
+        return [];
+      },
+      async kvGet() { return null; }
+    };
+    const isoReport = await runMaintainCycle(
+      { ...liveDeps, engine: isolatedEngine },
+      { dryRun: false, compactGraveyard: false, autoSafe: false, targetMaxReads: 3750 }
+    );
+    assert.equal(beautifyCalls, 1);
+    assert.equal(lastBeautifyOpts.forceViewLinks, false);
+    assert.equal(lastBeautifyOpts.engine, isolatedEngine);
+    assert.ok(isoReport.steps.beautifyPass1);
+    assert.equal(isoReport.steps.beautifySweep, null);
+
+    // Explicit forceViewLinks: true + full: true runs beautify_1, post-compact beautify_2, and keeps verbose arrays
+    beautifyCalls = 0;
+    callOrder.length = 0;
+    const fullReport = await runMaintainCycle(liveDeps, {
+      dryRun: false,
+      compactGraveyard: true,
+      graveyardDays: 1,
+      targetMaxReads: 3750,
+      forceViewLinks: true,
+      full: true
+    });
+    assert.equal(beautifyCalls, 2, "forceViewLinks runs both beautifyPass1 and post-compact beautifySweep");
+    assert.deepEqual(fullReport.steps.compaction.compactedEdges, [{ id: "ge_1" }]);
+    assert.deepEqual(fullReport.steps.compaction.hotHubsAfter, [{ id: "h1" }]);
+    assert.deepEqual(callOrder, [
+      "patches",
+      "dedup",
+      "selfLoops",
       "autoSafeMerges",
       "beautify_1",
       "compactEdges",
@@ -1525,17 +1654,6 @@ test("v4.5.2 runMaintainCycle supports zero-mutation dry-run, closed-loop mainte
       "graveyardCompact",
       "verify"
     ]);
-    assert.equal(fs.existsSync(lockPath), false);
-
-    const fullReport = await runMaintainCycle(liveDeps, {
-      dryRun: false,
-      compactGraveyard: true,
-      graveyardDays: 1,
-      targetMaxReads: 3750,
-      full: true
-    });
-    assert.deepEqual(fullReport.steps.compaction.compactedEdges, [{ id: "ge_1" }]);
-    assert.deepEqual(fullReport.steps.compaction.hotHubsAfter, [{ id: "h1" }]);
     assert.equal(fs.existsSync(lockPath), false);
 
     await assert.rejects(
@@ -1555,4 +1673,222 @@ test("v4.5.2 runMaintainCycle supports zero-mutation dry-run, closed-loop mainte
   } finally {
     fs.rmSync(tmpDir, { recursive: true, force: true });
   }
+});
+
+test("v4.5.3 removeSelfLoopEdges detects, archives to graveyard, and cleans self-loops across KV layers", async () => {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "agm-selfloop-test-"));
+  const graveyardPath = path.join(tmpDir, "graveyard.jsonl");
+  const buckets = new Map([
+    ["mem:graph:nodes", new Map([
+      ["n1", { id: "n1", type: "file", name: "conversation logs" }],
+      ["n2", { id: "n2", type: "concept", name: "log analysis" }]
+    ])],
+    ["mem:graph:edges", new Map([
+      ["e_self", { id: "e_self", sourceNodeId: "n1", targetNodeId: "n1", type: "reads", weight: 0.9 }],
+      ["e_real", { id: "e_real", sourceNodeId: "n1", targetNodeId: "n2", type: "uses", weight: 0.8 }]
+    ])],
+    ["mem:graph:edge-key", new Map([
+      ["n1|n1|reads", "e_self"],
+      ["n1|n2|uses", "e_real"]
+    ])],
+    ["mem:graph:edge-history", new Map([["e_self", { v: 1 }]])],
+    ["mem:graph:node-degree", new Map([["n1", 3], ["n2", 1]])],
+    ["mem:graph:retrieval-control", new Map([["current", { buildId: "b1", edges: 2 }]])]
+  ]);
+  const unlinkedIds = [];
+  let rebuildCount = 0;
+  const mockEngine = {
+    async kvList(bucket) {
+      return Array.from(buckets.get(bucket)?.values() || []);
+    },
+    async kvGet(bucket, key) {
+      return buckets.get(bucket)?.get(key) ?? null;
+    },
+    async kvSet(bucket, key, val) {
+      if (!buckets.has(bucket)) buckets.set(bucket, new Map());
+      buckets.get(bucket).set(key, structuredClone(val));
+    },
+    async kvDelete(bucket, key) {
+      buckets.get(bucket)?.delete(key);
+    },
+    async applyRetrievalRecord(ctrl, kind, id, record) {
+      assert.equal(kind, "edge");
+      assert.equal(record, null);
+      unlinkedIds.push(id);
+      return { next: { ...ctrl, edges: Math.max(0, (ctrl.edges || 1) - 1) } };
+    }
+  };
+
+  try {
+    const dryRes = await removeSelfLoopEdges(
+      { engine: mockEngine, secret: "s", graveyardPath, rebuildSnapshot: async () => { rebuildCount += 1; } },
+      { dryRun: true, graveyardPath }
+    );
+    assert.equal(dryRes.status, "dry_run");
+    assert.equal(dryRes.selfLoopsFound, 1);
+    assert.equal(dryRes.removedCount, 0);
+    assert.equal(buckets.get("mem:graph:edges").has("e_self"), true);
+    assert.equal(rebuildCount, 0);
+
+    const liveRes = await removeSelfLoopEdges(
+      { engine: mockEngine, secret: "s", graveyardPath, rebuildSnapshot: async () => { rebuildCount += 1; } },
+      { dryRun: false, graveyardPath }
+    );
+    assert.equal(liveRes.status, "self_loops_removed");
+    assert.equal(liveRes.removedCount, 1);
+    assert.equal(liveRes.affectedNodesCount, 1);
+    assert.equal(rebuildCount, 1);
+    assert.deepEqual(unlinkedIds, ["e_self"]);
+    assert.equal(buckets.get("mem:graph:edges").has("e_self"), false);
+    assert.equal(buckets.get("mem:graph:edges").has("e_real"), true);
+    assert.equal(buckets.get("mem:graph:edge-key").has("n1|n1|reads"), false);
+    assert.equal(buckets.get("mem:graph:edge-key").get("n1|n2|uses"), "e_real");
+    assert.equal(buckets.get("mem:graph:edge-history").has("e_self"), false);
+    assert.equal(buckets.get("mem:graph:node-degree").get("n1"), 1);
+    assert.equal(fs.existsSync(graveyardPath), true);
+    const archived = JSON.parse(fs.readFileSync(graveyardPath, "utf8").trim());
+    assert.equal(archived.kind, "edge");
+    assert.equal(archived.reason, "self_loop_removed");
+    assert.equal(archived.edge.id, "e_self");
+  } finally {
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test("v4.5.3 pickAnchorForIsolatedNode and runBeautify skip viewOnlyUnlinked by default and avoid w=0.9 uses", async () => {
+  const connected = [
+    { id: "c1", type: "concept", name: "Smart Router cooldown", _domainId: "ai_models", sourceObservationIds: ["obs_shared"] },
+    { id: "c2", type: "concept", name: "Gradle build cache", _domainId: "flutter_ui", sourceObservationIds: ["obs_other"] }
+  ];
+  const obsToNodes = new Map([["obs_shared", new Set([connected[0]])]]);
+  const projDeg = new Map([["c1", 2], ["c2", 1]]);
+
+  const p1 = pickAnchorForIsolatedNode(
+    { id: "iso_obs", type: "concept", name: "quota tracking", sourceObservationIds: ["obs_shared"] },
+    connected,
+    obsToNodes,
+    projDeg,
+    { id: "dev_tooling", anchor: { name: "/Users/crydamoure/.claude/skills", type: "file" } }
+  );
+  assert.equal(p1.matchReason, "shared_observation");
+  assert.equal(p1.anchor.id, "c1");
+  assert.equal(p1.type, "related_to");
+  assert.equal(p1.weight, 0.4);
+
+  const p2 = pickAnchorForIsolatedNode(
+    { id: "iso_tok", type: "concept", name: "Gradle optimization", sourceObservationIds: ["obs_none"] },
+    connected,
+    obsToNodes,
+    projDeg,
+    { id: "flutter_ui", anchor: { name: "flutter-expert", type: "concept" } }
+  );
+  assert.equal(p2.matchReason, "same_domain_token_overlap");
+  assert.equal(p2.anchor.id, "c2");
+  assert.equal(p2.type, "related_to");
+  assert.equal(p2.weight, 0.35);
+
+  const p3 = pickAnchorForIsolatedNode(
+    { id: "iso_fb", type: "concept", name: "completely unrelated xyz", sourceObservationIds: [] },
+    connected,
+    obsToNodes,
+    projDeg,
+    { id: "ai_models", anchor: { name: "Smart AI Router", type: "pattern" }, subAnchor: { name: "OpenAI chat completions API", type: "concept" } }
+  );
+  assert.equal(p3.matchReason, "domain_anchor_fallback");
+  assert.equal(p3.anchor.name, "Smart AI Router");
+  assert.equal(p3.type, "related_to");
+  assert.equal(p3.weight, 0.35);
+
+  // Case A: viewOnlyUnlinked exists in view (degree 0 in view, degree >= 1 globally), zero truly isolated nodes
+  const viewOnlyEngine = {
+    async kvList(bucket) {
+      if (bucket === "mem:graph:nodes") {
+        return [
+          { id: "v1", type: "concept", name: "ViewOnlyNode", sourceObservationIds: ["obs_1"] },
+          { id: "out1", type: "concept", name: "OutOfViewPartner", sourceObservationIds: ["obs_1"] }
+        ];
+      }
+      if (bucket === "mem:graph:edges") {
+        return [{ id: "e_ext", sourceNodeId: "v1", targetNodeId: "out1", type: "depends_on", weight: 0.9 }];
+      }
+      return [];
+    }
+  };
+  let injectedRels = [];
+  let rebuildCalls = 0;
+  const noOpReport = await runBeautify("mock-secret", {
+    quiet: true,
+    skipLock: true,
+    engine: viewOnlyEngine,
+    applyPatchesFn: () => {},
+    queryGraphFn: async () => ({
+      nodes: [{ id: "v1", type: "concept", name: "ViewOnlyNode", degree: 0 }],
+      edges: [],
+      unlinked: [{ id: "v1", type: "concept", name: "ViewOnlyNode", degree: 0 }],
+      degrees: { v1: 0 }
+    }),
+    applyDirectXmlLinksFn: async (_s, _e, rels) => {
+      injectedRels.push(...rels);
+      return { edgesAdded: rels.length };
+    },
+    rebuildSnapshotFn: async () => { rebuildCalls += 1; }
+  });
+  assert.equal(noOpReport.version, "4.5.3");
+  assert.equal(noOpReport.forceViewLinks, false);
+  assert.equal(noOpReport.trulyIsolatedViewCount, 0);
+  assert.equal(noOpReport.viewOnlyUnlinkedCount, 1);
+  assert.equal(noOpReport.globalIsolatedBefore, 0);
+  assert.equal(noOpReport.globalIsolatedLinked, 0);
+  assert.equal(injectedRels.length, 0);
+  assert.equal(rebuildCalls, 0);
+
+  // Case B: engine also has one truly isolated node; ONLY the truly isolated node gets linked (related_to, w<=0.4)
+  const mixedEngine = {
+    async kvList(bucket) {
+      if (bucket === "mem:graph:nodes") {
+        return [
+          { id: "v1", type: "concept", name: "ViewOnlyNode", sourceObservationIds: ["obs_1"] },
+          { id: "out1", type: "concept", name: "OutOfViewPartner", sourceObservationIds: ["obs_1"] },
+          { id: "iso1", type: "concept", name: "LonelyConcept", sourceObservationIds: ["obs_1"] }
+        ];
+      }
+      if (bucket === "mem:graph:edges") {
+        return [{ id: "e_ext", sourceNodeId: "v1", targetNodeId: "out1", type: "depends_on", weight: 0.9 }];
+      }
+      return [];
+    }
+  };
+  injectedRels = [];
+  rebuildCalls = 0;
+  const isoReport = await runBeautify("mock-secret", {
+    quiet: true,
+    skipLock: true,
+    engine: mixedEngine,
+    applyPatchesFn: () => {},
+    queryGraphFn: async () => ({
+      nodes: [
+        { id: "v1", type: "concept", name: "ViewOnlyNode", degree: 0 },
+        { id: "iso1", type: "concept", name: "LonelyConcept", degree: 0 }
+      ],
+      edges: [],
+      unlinked: [
+        { id: "v1", type: "concept", name: "ViewOnlyNode", degree: 0 },
+        { id: "iso1", type: "concept", name: "LonelyConcept", degree: 0 }
+      ],
+      degrees: { v1: 0, iso1: 0 }
+    }),
+    applyDirectXmlLinksFn: async (_s, _e, rels) => {
+      injectedRels.push(...rels);
+      return { edgesAdded: rels.length };
+    },
+    rebuildSnapshotFn: async () => { rebuildCalls += 1; }
+  });
+  assert.equal(isoReport.globalIsolatedBefore, 1);
+  assert.equal(isoReport.globalIsolatedLinked, 1);
+  assert.equal(isoReport.matchBreakdown.shared_observation, 1);
+  assert.equal(injectedRels.length, 1);
+  assert.equal(injectedRels[0].source, "LonelyConcept");
+  assert.equal(injectedRels[0].type, "related_to");
+  assert.ok(injectedRels[0].weight <= 0.4);
+  assert.equal(rebuildCalls, 1);
 });

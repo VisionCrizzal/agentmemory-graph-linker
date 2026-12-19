@@ -1,4 +1,4 @@
-# AgentMemory Knowledge Graph Linker, Semantic Planner, Edge Compactor & Smart AI Router (v4.5.2)
+# AgentMemory Knowledge Graph Linker, Semantic Planner, Edge Compactor & Smart AI Router (v4.5.3)
 
 [![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](./LICENSE)
 [![Companion for AgentMemory](https://img.shields.io/badge/Companion%20For-rohitg00%2Fagentmemory-blue.svg)](https://github.com/rohitg00/agentmemory)
@@ -10,15 +10,15 @@
 > Bộ công cụ này là skill bổ trợ thiết kế đặc thù cho dự án mã nguồn mở **[AgentMemory (`rohitg00/agentmemory`)](https://github.com/rohitg00/agentmemory)**.
 > Skill tương tác trực tiếp với daemon `@agentmemory/agentmemory` (`0.9.37` / `0.9.36` / `0.9.35` / `0.9.34` / `0.9.33` / `iii 0.25.1`), kết nối WebSocket (`ws://127.0.0.1:49134`) và đồ thị tri thức (`http://localhost:3113/#graph`). Máy cần cài đặt và chạy [AgentMemory](https://github.com/rohitg00/agentmemory) trước khi sử dụng.
 
-Bộ công cụ **Hybrid Neuro-Symbolic Antigravity Skill (`agentmemory-graph-linker` v4.5.2)** kèm **Task-Aware Smart AI Router (v4.4)** tối ưu cho **Gemini Helium & Gemini 4 Hydrogen** trên `@agentmemory/agentmemory@0.9.35–0.9.37` (64-shard nén gọn `schema: 5` + tương thích ngược `schema: 2/3/4`): bổ sung chu trình bảo trì khép kín 1 lệnh **`--maintain`**, chốt chặn an toàn bằng code (`evaluateMergeSafetyGuard` chống gộp nhầm khác basename / lệch phiên bản, bảo vệ nút tồn tại trong `--apply-temporal`, tách `function`/`file`/`library` khỏi auto-safe số nhiều), lọc sẵn ứng viên nhiễu (`--suggest-merges`), nén cạnh `--simulate-budget` / `--compact-edges --global`, xóa tombstone 64 shard (`--reclaim-dead`), tự vá `0.9.33`–`0.9.37` và kiểm định bắt buộc `--verify-json [--strict]`.
+Bộ công cụ **Hybrid Neuro-Symbolic Antigravity Skill (`agentmemory-graph-linker` v4.5.3)** kèm **Task-Aware Smart AI Router (v4.4)** tối ưu cho **Gemini Helium & Gemini 4 Hydrogen** trên `@agentmemory/agentmemory@0.9.35–0.9.37` (64-shard nén gọn `schema: 5` + tương thích ngược `schema: 2/3/4`): bổ sung chu trình bảo trì khép kín **`--maintain`** (`--dedup -> --clean-self-loops -> --auto-safe -> beautify chỉ nối node cô lập thật`), chốt chặn an toàn bằng code (`evaluateMergeSafetyGuard`, bảo vệ nút tồn tại trong `--apply-temporal`, tách `function`/`file`/`library` khỏi auto-safe số nhiều), bỏ ép nối bừa `uses` `w=0.9` trong `runBeautify`, tách `viewOnlyUnlinked` khỏi `trulyIsolated` trong `--verify-json [--strict]`, nén cạnh `--simulate-budget` / `--compact-edges --global` và xóa tombstone 64 shard (`--reclaim-dead`).
 
 ---
 
-## ✨ Tính năng nổi bật (v4.5.2)
+## ✨ Tính năng nổi bật (v4.5.3)
 
-1. **Chu Trình Bảo Trì Khép Kín 1 Lệnh (`--maintain`) & Cổng Kiểm Định (`--verify-json [--strict]`)**:
-   - `--maintain [--dry-run] [--compact-graveyard --graveyard-days N] [--target-reads 3750] [--full]` chạy trọn quy trình có khóa an toàn: vá `dist` -> khóa tạm -> `--dedup` -> gộp `--auto-safe` -> `--beautify` -> nén cạnh nếu vượt ngân sách + tự quét `beautifySweep` bù các node vừa tụt cạnh -> `--reclaim-dead` -> nén Cold Graveyard (nếu bật) -> nhả khóa trong `finally` -> `--verify-json --strict` (xuất JSON gọn mặc định; truyền `--full` nếu muốn kèm danh sách cạnh chi tiết).
-   - `--verify-json [--strict]` xuất JSON (`status: "verified" | "failed"`, `version: "4.5.2"`, `invariants` gồm `indexSchema` và `singleScopeBytes`, `checks`) và chỉ trả exit code `0` khi mọi bất biến & ngân sách đọc (`4096`) đạt chuẩn.
+1. **Chu Trình Bảo Trì Khép Kín (`--maintain`) & Cổng Kiểm Định Trung Thực (`--verify-json [--strict]`)**:
+   - `--maintain [--dry-run] [--compact-graveyard --graveyard-days N] [--target-reads 3750] [--force-view-links] [--full]` chạy quy trình có khóa an toàn: vá `dist` -> khóa tạm -> `--dedup` -> `--clean-self-loops` (`removeSelfLoopEdges`) -> gộp `--auto-safe` -> `runBeautify` có chọn lọc (chỉ chạy khi còn node `globalDeg === 0` trừ khi truyền `--force-view-links`) -> nén cạnh nếu vượt ngân sách -> `--reclaim-dead` -> nén Cold Graveyard -> nhả khóa trong `finally` -> `--verify-json --strict`.
+   - `--verify-json [--strict]` tách riêng `trulyIsolatedViewCount` với `viewOnlyUnlinkedCount`, kiểm tra thêm `selfLoopCount === 0` (`checks.noSelfLoops`), xuất JSON (`status: "verified" | "failed"`, `version: "4.5.3"`) và đạt chuẩn khi mọi bất biến & ngân sách đọc (`4096`) hợp lệ.
 2. **Mô Phỏng Ngân Sách Đọc & Nén Cạnh Trang/Toàn Cục (`--simulate-budget` & `--compact-edges [--global]`)**:
    - Tính toán chi phí đọc KV theo giới hạn `maxReads: 4096` (`8MB`), hỗ trợ `--global` để mô phỏng và dọn các cạnh heuristic `related_to` (`weight <= 0.45`) dư thừa trên các hub cũ ngoài trang top-500 vào `graveyard.jsonl` (`estimatedKvRecordsFreed`, mặc định dry-run; truyền `--apply` để thực thi).
    - Bảo vệ tuyệt đối `minDegree >= 2` và giữ nguyên các cạnh ngữ nghĩa mạnh (`fixes`, `depends_on`, `imports`, `modifies`, `uses` hoặc `weight >= 0.8`).
@@ -46,15 +46,15 @@ agentmemory-graph-linker/
 ├── LICENSE                                        # Giấy phép mã nguồn mở MIT
 ├── README.md                                      # Tài liệu tiếng Anh (Mặc định)
 ├── README-VN.md                                   # Tài liệu tiếng Việt
-├── install.sh                                     # Script cài đặt tự động & vá hệ thống v4.5.2 (hỗ trợ --no-restart)
+├── install.sh                                     # Script cài đặt tự động & vá hệ thống v4.5.3 (hỗ trợ --no-restart)
 ├── skill/
 │   └── agentmemory-graph-linker/
-│       ├── SKILL.md                               # Skill 2-Rail cho Gemini Helium & Hydrogen (v4.5.2)
+│       ├── SKILL.md                               # Skill 2-Rail cho Gemini Helium & Hydrogen (v4.5.3)
 │       ├── REFERENCE.md                           # Chi tiết ngân sách 4096, 5 tầng KV, schema 5/3/2, guardrail & changelog
 │       └── scripts/
-│           ├── graph-linker.mjs                   # CLI thực thi, luồng --maintain, 64-shard KV & cổng kiểm định (v4.5.2)
+│           ├── graph-linker.mjs                   # CLI thực thi, --maintain, --clean-self-loops & verify gate (v4.5.3)
 │           ├── edge-compactor.mjs                 # Mô phỏng ngân sách đọc & nén cạnh trang/toàn cục an toàn
-│           └── semantic-planner.mjs               # Chấm điểm đồng nghĩa có chốt chặn, gộp alias & bi-temporal (v4.5.2)
+│           └── semantic-planner.mjs               # Chấm điểm đồng nghĩa có chốt chặn, gộp alias & bi-temporal (v4.5.3)
 ├── router/
 │   ├── smart-router.mjs                           # 12-Tier Task-Aware Smart AI Router v4.4 (đọc key từ ~/.agentmemory/.env)
 │   └── com.agentmemory.smartrouter.plist.example  # Mẫu LaunchAgent tự chạy ngầm trên macOS
@@ -85,7 +85,7 @@ SCRIPT=~/.gemini/config/skills/agentmemory-graph-linker/scripts/graph-linker.mjs
 # 1. Kiểm tra trạng thái đồ thị, các bất biến nền, hoặc chạy bảo trì khép kín 1 lệnh
 node "$SCRIPT" --status
 node "$SCRIPT" --verify-json [--strict]
-node "$SCRIPT" --maintain [--target-reads N] [--limit N] [--compact-graveyard] [--graveyard-days N] [--no-auto-safe] [--no-strict] [--full] [--dry-run] [--quiet] [--minify]
+node "$SCRIPT" --maintain [--target-reads N] [--limit N] [--compact-graveyard] [--graveyard-days N] [--no-auto-safe] [--no-strict] [--force-view-links] [--full] [--dry-run] [--quiet] [--minify]
 
 # 2. Trích xuất ứng viên rút gọn & mô phỏng ngân sách (theo trang hoặc toàn cục --global)
 node "$SCRIPT" --audit [--days 14]
@@ -96,6 +96,7 @@ node "$SCRIPT" --suggest-links [--limit N] [--pair-mode] [--full] [--minify]
 # 3. Thực thi nguyên tử trên 5 tầng KV + pipeline gộp 1 lệnh
 node "$SCRIPT" --lock "Manual refactoring"
 node "$SCRIPT" --dedup [--auto-safe]
+node "$SCRIPT" --clean-self-loops [--dry-run] [--quiet] [--json]
 node "$SCRIPT" --merge-plan '<json_or_file>' [--auto-safe] [--force] [--dry-run]
 node "$SCRIPT" --prune [--days 14] [--include-stale] [--include-hallucinations] [--no-hallucinations]
 node "$SCRIPT" --apply-temporal '<json_or_file>' [--allow-new-nodes] [--dry-run]
@@ -113,7 +114,7 @@ node "$SCRIPT" --reclaim-dead [--dry-run]
 node "$SCRIPT" --delete "Tên Node 1" "gn_id_2"
 
 # 5. Fallback liên kết 0 token, tối ưu RAM & bảo trì hệ thống/log
-node "$SCRIPT" --beautify
+node "$SCRIPT" --beautify [--force-view-links] [--quiet] [--json]
 node "$SCRIPT" --auto
 node "$SCRIPT" --dump
 node "$SCRIPT" --apply /path/to/links.json
@@ -130,6 +131,9 @@ node "$SCRIPT" --verify-json --strict
 
 ## 📋 Changelog (Lịch sử phiên bản)
 
+- **v4.5.3 (2026-12-19)**:
+  - **Sửa gốc `runBeautify` chống bịa cạnh `uses` `w=0.9` & `pickAnchorForIsolatedNode` (`graph-linker.mjs`)**: Ngừng ép nối các node `viewOnlyUnlinked` (`globalDeg >= 1`) mặc định (`--force-view-links` nếu muốn bật lại), chỉ nối node cô lập thật (`globalDeg === 0`) theo 3 mức ưu tiên (chung `observation` `related_to` `w=0.4` -> trùng từ khóa cùng domain `related_to` `w=0.35` -> anchor domain `related_to` `w=0.35`), không rebuild snapshot thừa khi không có thay đổi.
+  - **Tự động dọn Self-Loop (`--clean-self-loops`) & Kiểm định trung thực (`--verify-json [--strict]`)**: Bổ sung `removeSelfLoopEdges` (sao lưu vào Cold Graveyard với `reason: "self_loop_removed"`, chạy tự động sau `--dedup` trong `--maintain`), tách `trulyIsolatedViewCount` với `viewOnlyUnlinkedCount` kèm `selfLoopCount` trong `evaluateVerifyInvariants`/`runVerifyJson`, bỏ `beautify` thừa trong `--maintain` khi `globalDeg0Count === 0`, và nâng `VERSION` / `PLANNER_VERSION` lên `"4.5.3"` (`48/48` unit test pass).
 - **v4.5.2 (2026-12-19)**:
   - **Chu trình bảo trì khép kín 1 lệnh (`--maintain` / `runMaintainCycle`)**: Thực thi tự động vá -> khóa tạm -> `--dedup` -> `--auto-safe` merges -> `--beautify` -> nén cạnh khi chạm ngưỡng `--target-reads` (mặc định `3750`, tự ẩn `compactedEdges`/`hotHubsAfter` trừ khi truyền `--full`) + tự quét `beautifySweep` -> `--reclaim-dead` -> nén Cold Graveyard (`--compact-graveyard --graveyard-days N`) -> nhả khóa an toàn trong `finally` -> `--verify-json --strict` (hỗ trợ `--dry-run`).
   - **Chốt chặn chống gộp/bịa sai cho Gemini Helium & `SKILL.md` 2-Rail**: Xuất khẩu `evaluateMergeSafetyGuard` trong `semantic-planner.mjs` để chặn gộp nhầm khác basename tệp, khác gốc đường dẫn tuyệt đối (`/Users/<user>/...` vs `/Library/...`), hoặc lệch số phiên bản (`v0.9.36` vs `v0.9.37`) trừ khi có `--force`; lọc trước cặp nhiễu ở `--suggest-merges` (`--include-noisy` để xem lại); loại `function`/`file`/`library` khỏi `plural_singular_safe`; khóa `existingOnly: true` trong `applyTemporalLinks` trừ khi có `--allow-new-nodes`; viết lại `SKILL.md` theo 2 luồng chống nhảy bước và kiểm chứng tương thích `@agentmemory/agentmemory@0.9.35–0.9.37` (`46/46` unit test pass).
