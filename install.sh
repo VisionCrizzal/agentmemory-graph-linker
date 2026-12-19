@@ -30,13 +30,13 @@ cp "$REPO_DIR/router/smart-router.mjs" "$AGENTMEMORY_DIR/smart-router.mjs"
 echo "    ✓ Copied smart-router.mjs to $AGENTMEMORY_DIR/smart-router.mjs"
 if [ "$NO_RESTART" = "1" ]; then
   echo "    ✓ Skipping Smart AI Router kickstart (--no-restart)"
-  echo "==> Applying v4.5.3 (@agentmemory/agentmemory@0.9.35-0.9.37) dist patches offline..."
+  echo "==> Applying v4.5.3 (@agentmemory/agentmemory@0.9.35-0.9.38) dist patches offline..."
   node -e 'import(process.argv[1]).then((m) => m.applySystemAndRamPatches({ tuneRamEnv: false }))' "$AGENTS_SKILL_DIR/scripts/graph-linker.mjs" >/dev/null 2>&1 || true
   echo "    ✓ Patched dist/*.mjs offline (keeping .env and sleeping services untouched)"
 else
   launchctl kickstart -k "gui/$(id -u)/com.agentmemory.smartrouter" 2>/dev/null || true
   echo "    ✓ Restarted Smart AI Router service"
-  echo "==> Applying v4.5.3 (@agentmemory/agentmemory@0.9.35-0.9.37) system, XML-entity & RAM patches via graph-linker.mjs..."
+  echo "==> Applying v4.5.3 (@agentmemory/agentmemory@0.9.35-0.9.38) system, XML-entity & RAM patches via graph-linker.mjs..."
   node "$AGENTS_SKILL_DIR/scripts/graph-linker.mjs" --heal >/dev/null 2>&1 || true
   echo "    ✓ Patched maxReads: 4096, parseAttrs/parseTemporalGraphXml XML decoding, heuristic cap=4, dual-path lock, and .env RAM limits"
 fi

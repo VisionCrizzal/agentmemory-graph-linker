@@ -107,7 +107,7 @@ In AgentMemory, every node and edge lives across **5 synchronized KV layers** in
 ## 5. Sentry-Style Error Deduplication, Unicode Normalization & `parseAttrs` Self-Patch (`--dedup` & `--rename`)
 
 ### Why Phantom `&amp;quot;` & Unicode Hyphen `‑` Nodes Happened
-1. In `@agentmemory/agentmemory` v0.9.32, `parseAttrs(raw)` extracted XML attributes without decoding XML entities (`&quot;`, `&lt;`, `&gt;`, `&apos;`, `&amp;`), creating recursive `&amp;quot;` node clones.
+1. Unpatched `parseAttrs(raw)` extracted XML attributes without decoding XML entities (`&quot;`, `&lt;`, `&gt;`, `&apos;`, `&amp;`), creating recursive `&amp;quot;` node clones.
 2. LLM outputs sometimes emit non-breaking hyphens `‑` (`\u2011`), figure dashes, or zero-width characters (`\u200b-\u200d\ufeff`), splitting identical entities into separate graph nodes.
 
 ### Fixes
@@ -136,20 +136,20 @@ In AgentMemory, every node and edge lives across **5 synchronized KV layers** in
 - Counts non-self-loop global degrees separately from `selfLoopCount` and splits `unlinkedCount` into `trulyIsolatedViewCount` (`nonSelfDeg === 0`) and `viewOnlyUnlinkedCount` (`nonSelfDeg >= 1`).
 - Returns `{ status: "verified" | "failed", version: "4.5.3", strict, invariants: { unlinkedCount, trulyIsolatedViewCount, viewOnlyUnlinkedCount, globalDeg0Count, selfLoopCount, incompleteRecords, auditReducible, truncated, pageTruncated, budgetExhausted, estimatedReads, maxReads, headroomReads, maintenanceLockActive, coverage, indexState, indexReady, indexSchema, singleScopeBytes, viewNodes, viewEdges, totalStoreNodes, totalStoreEdges, ... }, checks: { viewLinked, noTrulyIsolatedInView, globalConnected, noSelfLoops, indexComplete, auditClean, untruncated, budgetWithinLimit, strictBudgetOk, indexReady, maintenanceUnlocked } }`.
 - Exits `0` iff `trulyIsolatedViewCount === 0 && globalDeg0Count === 0 && selfLoopCount === 0 && incompleteRecords === 0 && auditReducible === 0 && (!strict || !budgetExhausted)` (keeps legacy `viewLinked` fallback when `trulyIsolatedViewCount` is omitted); otherwise exits `1`.
-- Note on `@agentmemory/agentmemory` pagination vs. read budget: `POST /agentmemory/graph/query { limit: 500 }` sets `truncated: true` whenever `totalStoreNodes > 500` (non-null cursor) OR `reader.exhausted` exceeds `maxReads: 4096`. v4.3 computes `budgetExhausted` directly via `estimateSubgraphReadCost(viewNodes, allEdges)` (`estimatedReads > 4096`), keeping `pageTruncated` informational so healthy stores with `> 500` nodes pass `--verify-json --strict` whenever `estimatedReads <= 4096`.
+- Note on `@agentmemory/agentmemory` pagination vs. read budget: `POST /agentmemory/graph/query { limit: 500 }` sets `truncated: true` whenever `totalStoreNodes > 500` (non-null cursor) OR `reader.exhausted` exceeds `maxReads: 4096`. `runVerifyJson` computes `budgetExhausted` directly via `estimateSubgraphReadCost(viewNodes, allEdges)` (`estimatedReads > 4096`), keeping `pageTruncated` informational so healthy stores with `> 500` nodes pass `--verify-json --strict` whenever `estimatedReads <= 4096`.
 
 ---
 
-## 7. Real `iii-engine` RAM, `0.9.33`–`0.9.37` Compatibility & Extraction Optimization (`--optimize-ram`, `--reclaim-dead`, `--heal`)
+## 7. Real `iii-engine` RAM, `0.9.35–0.9.38` Compatibility & Extraction Optimization (`--optimize-ram`, `--reclaim-dead`, `--heal`)
 
-Why AgentMemory grows in RAM/disk and drops frames on `@agentmemory/agentmemory@0.9.33`–`0.9.37` (`iii 0.25.1`):
+Why AgentMemory grows in RAM/disk and drops frames on `@agentmemory/agentmemory@0.9.35–0.9.38` (`iii 0.25.1`):
 - `state_store.db` is loaded completely into `state-0.22.22` worker RAM (~4x JSON-to-Rust expansion). Deleting nodes/edges historically overwrote `record:*` with tombstones and retained empty posting roots.
 - `worker-compose.yaml` sets `AGENTMEMORY_DATA_DIR=~/Library/Application Support/agentmemory`, while `graph-linker` / `smart-router` write `~/.agentmemory/maintenance.lock`.
-- `state::list_keys` on unsharded schema 2 `mem:graph:retrieval-data` exceeds the 64 MiB (`67108864` byte) `iii` WebSocket limit (`0.9.34` schema 3 shards retrieval data across 64 scopes; `0.9.35` schema 5 further compacts digests, inline postings, and derived record postings).
+- `state::list_keys` on unsharded legacy `schema: 2` retrieval data exceeded the 64 MiB (`67108864` byte) `iii` WebSocket limit (`schema: 3` sharded retrieval data across 64 scopes, and `schema: 5` further compacts digests, inline postings, and derived record postings).
 
 `node graph-linker.mjs --optimize-ram` / `--heal` / `--reclaim-dead`:
 1. Tunes `~/.agentmemory/.env` with **`MAX_OBS_PER_SESSION=0`** (unlimited observations per session, preventing dead-letter drops) and `AGENTMEMORY_CAPTURE_OUTPUT_MAX=3500`.
-2. Patches `dist/*.mjs` across all 10 `0.9.33`–`0.9.37` anchors via `applyDistContentPatches`:
+2. Patches `dist/*.mjs` across all 10 runtime anchors via `applyDistContentPatches`:
    - `maxReads: 4096` (`8MB`), `parseAttrs` XML decoding, AND `parseTemporalGraphXml` XML attribute/property decoding.
    - **`MAX_HEURISTIC_EDGES_PER_OBS = 4`** (reduced from `12`) and **`mem::graph-extract` `obsIds.slice(-32)`** audit target cap.
    - **Dual-path `maintenance.lock` guards** checking both `AGENTMEMORY_DATA_DIR/maintenance.lock` and `~/.agentmemory/maintenance.lock` in `mem::graph-extract` and `event::session::stopped` (`graph_wm:<sessionId>`).
@@ -194,47 +194,4 @@ Additional v4.4 router hardening:
 - **Compact `schema: 5` & `schema: 4` Retrieval Index Engine**: Implemented `22`-char `base64url` hashing, `SHORT_DIGEST_ALPHABET` modulo-64 sharding in `retrievalDataScope(control, key)`, `10`-char `keyPrefix` (`:rn:`/`:re:`/`:rh:`/`:o:`/`:e:`), inline posting arrays (`INLINE_POSTING_IDS = 32`, `INLINE_POSTING_BYTES = 4096`) with doubly-linked list overflow, empty root cleanup at `count === 0`, and derived postings (`postingsOf`, `storedRecord`, `storedPostings`) that omit redundant `.postings` arrays from `schema: 5` records — while keeping 100% backward compatibility with `schema: 2` and `schema: 3`.
 - **Schema 5 `.bin` Reclamation & Installer Flag**: Extended `resolveRetrievalDataBinPaths` (`schema >= 3`) and `reclaimDeadRetrievalAndOrphanKeys` to match compacted `:rn:`/`:re:`/`:rh:`/`:o:` prefixes and posting-less tombstones, added `--no-restart` offline patch mode to `install.sh`, and bumped `VERSION` / `PLANNER_VERSION` to `"4.5"`.
 
-### v4.4 (2026-11-29) — `@agentmemory/agentmemory@0.9.34` 64-Shard Schema 3, Schema 2 Compatibility & Smart Router v4.4
-- **64-Shard Graph Retrieval Index Routing (#1840)**: Added `RETRIEVAL_DATA_SHARD_COUNT = 64`, `isGraphScope`, `retrievalDataShardScope`, and `retrievalDataScope(control, key)` matching `@agentmemory/agentmemory@0.9.34` 1-to-1; routes `createApplyRetrievalRecord` and `createGraphKvEngine` (`resolveScope` generation suffixing) across `mem:graph:retrieval-data:shard:00..3f` under `schema: 3` while preserving full `schema: 2` (`mem:graph:retrieval-data`) backward compatibility.
-- **Multi-Shard `.bin` Reclamation (`--reclaim-dead`)**: Added `resolveRetrievalDataBinPaths(control, options)` to scan all existing shard `.bin` files (`mem%3Agraph%3Aretrieval-data%3Ashard%3A00..3f.bin`, with optional `:generation:<uuid>` suffix) or legacy `.bin`, live-verifying and deleting every tombstone/empty root against its exact shard (`indexSchema`, `shardFilesScanned`).
-- **Index Telemetry in `--verify-json` & `--status`**: Exposed `indexSchema` and `singleScopeBytes` in `--verify-json` `invariants`, and `indexState` and `singleScopeBytes` in `--status`; bumped `VERSION` and `PLANNER_VERSION` to `"4.4"`.
-- **Smart AI Router v4.4 (12-Tier)**: Removed the low-performance Z Fold 3 local LLM targets (`127.0.0.1:8080`, `192.168.1.231:8080`, `qwen2.5-3b-instruct`) and their `:8080` cooldown rule from `router/smart-router.mjs`, keeping the 11 cloud/Gemma LLM tiers plus Local Extractive Fallback.
-
-### v4.3 (2026-11-24) — `@agentmemory/agentmemory@0.9.33` Compatibility, Zero-Tombstone Reclamation & Router v4.3
-- **Full `0.9.33` Dist Patch Suite (`applyDistContentPatches`)**: Added `parseTemporalGraphXml` XML decoding, `MAX_HEURISTIC_EDGES_PER_OBS = 4`, `mem::graph-extract` `obsIds.slice(-32)` audit cap, and dual-path `maintenance.lock` upgrades (checking both `AGENTMEMORY_DATA_DIR` and `~/.agentmemory`) in `mem::graph-extract` and `event::session::stopped`.
-- **Zero-Tombstone KV Lifecycle & Dead Key Reclamation (`--reclaim-dead`)**: Replaced `{ row: null, postings: [] }` tombstones and empty non-inventory roots in `createApplyRetrievalRecord` with `kvDelete`, added `listScopeWithFallback` chunked `64 MiB` fallback, fixed composite `["adjacency", id]` / `["mem:graph:name-index", ...]` membership deletion across `semantic-planner.mjs` & `graph-linker.mjs`, and added `--reclaim-dead` (live `kvGet` verification of graveyard + `.bin` candidates).
-- **Global Edge Compaction, Cold Graveyard Gzip Rotation & Strict Budget Separation**: Added `--global` support to `--simulate-budget` and `--compact-edges` (`estimatedKvRecordsFreed`), added `--graveyard-compact [--days N]` (monthly `.jsonl.gz`) + edge & `--from-archive` support in `--restore`, stripped OTel noise + added `404`/`413`/`payload_too_large` detection in `inspectAndHealLogs`, and separated informational `pageTruncated` from `budgetExhausted` in `--verify-json --strict`.
-- **Smart AI Router v4.3**: Added per-target `8,500`-char Groq prompt cap, status-aware `computeCooldownMs`, tuned target timeouts, `<temporal_graph>` + `<relationships/>` handling, and dual-path `maintenance.lock` detection.
-
-### v4.1 (2026-11-16) — Token-Efficient Consolidation & One-Shot Compaction Cycle
-- **Compact Candidate Serialization & Clean JSON Stdout (`--quiet` / `--json` / `--minify`)**:
-  - `findSemanticDuplicateCandidates` and `buildSemanticLinkBatch` default to `compact: true` (`--full` opts back into verbose fields): strips redundant 24-ID `sourceObservationIds` dumps from candidate summaries and replaces per-item duplicated `candidateHubs` objects with a single root `hubCatalog` + per-item `candidateHubIds`.
-  - Disables noisy `[OTel]` SDK emission by default (`otel: { enabled: false }`) and filters `[iii]`/`[OTel]` stdout debug chatter across JSON modes (`installSdkLogGuard`), enabling direct `JSON.parse` / `jq` consumption.
-- **Connected-Component Synonym Clustering & `--auto-safe` Classification (`semantic-planner.mjs`)**:
-  - Groups duplicate pairs into multi-node `clusters` with a single `canonicalWinner`, `mergeNodes`, and ready-to-run `planItems` to avoid multi-round pairwise merge drift.
-  - Adds `classifyAutoSafeMerge` (`compact_match_safe`, `plural_singular_safe`, `corroborated_high_sim` with numeric/version token mismatch and disjoint-basename guards) exposed via `--suggest-merges --auto-safe`, `--merge-plan --auto-safe`, `--dedup --auto-safe`, and `--apply-and-compact --auto-safe`.
-- **Global Connectivity Distinction & `hubLeafGroups` (`--suggest-links --pair-mode`)**:
-  - Separates `trulyIsolatedCount` (`globalDegree === 0`) from `viewOnlyUnlinkedCount` (`alreadyConnectedGlobally: true`), attaches `budget` telemetry, and discovers compactable `deg=2` leaf clusters attached to `w <= 0.45` hot-hub edges (`expectedNetReadDeltaPerPair: -4` when `hubDeg >= 4` & in-page, or `-2`).
-- **One-Shot Pipeline (`--apply-and-compact` / `--cycle` / `runApplyAndCompactCycle`)**:
-  - Runs optional `--auto-safe` merges, explicit `--merge-plan`, temporal `--links`, `compactRedundantEdges`, **one** deferred `triggerSnapshotRebuild`, and post-budget/verification reporting inside a single worker session (`skipSnapshot: true` on intermediate steps).
-
-### v4.0 (2026-11-13) — Gemini 4 Hydrogen Hybrid Neuro-Symbolic Upgrade
-- **Read-Budget Simulator & Safe Edge Compaction (`edge-compactor.mjs`)**: Added `--simulate-budget` and `--compact-edges [--apply]` to keep `POST /agentmemory/graph/query` under `maxReads: 4096` without ever dropping endpoints below `minDegree >= 2`.
-- **Semantic Planner & Bi-Temporal Graph (`semantic-planner.mjs`)**: Added `--suggest-merges`, `--merge-plan` (bounded `aliases <= 10`, `sourceObservationIds <= 24` under `MAX_POSTINGS=192`), `--suggest-links` (with `mem:obs:*` excerpts + hubs), and `--apply-temporal` (`tvalid`, `tvalidEnd`, `supersedes`/`replaces`, `isLatest: false`, `supersededBy`, and `preserveRelationType: true`).
-- **Mandatory Verification Gate (`--verify-json [--strict]`)**: Added deterministic JSON invariant check + exit codes (`0` verified / `1` failed).
-- **Task-Aware Smart AI Router v4.0 (`smart-router.mjs`)**: Added `FAST_MODEL_ORDER` vs `ACCURACY_MODEL_ORDER` (`selectTargetsForFormat`), added `gemini-flash-latest`, fixed `<observation>` `buildLocalExtractiveFallback` hygiene (removed fake `.env` fallback edges), expanded `sanitizeGraphXmlOutput` for body XML tags, and exported pure helpers behind an entrypoint guard.
-- **Modular Entrypoint Guards & Automated `node:test` Suite**: Guarded `main()` in `graph-linker.mjs`, exported core helpers, updated `install.sh` v4.0 (`chmod +x` across all `scripts/*.mjs`), and added zero-side-effect `tests/*.test.mjs`.
-
-### v3.2 (2026-11-09) — Session Stability, Heuristic Hygiene & Audio Constellation
-- **Unlimited Session Observations (`MAX_OBS_PER_SESSION=0`)**: Replaced the `800` cap with `0` (unlimited) in `--optimize-ram` / `--heal` to prevent dead-letter rejections in long sessions.
-- **Music & Audio Constellation Preservation**: Added `song` to `IMMUNE_NODE_TYPES` and linked Hi-Res audio/music entities into `macOS Hardware & Hi-Res Audio`.
-- **`event::session::stopped` Watermark & `extractGraphHeuristics` Guards**: Added `graph_wm:<sessionId>` incremental watermarking, heuristic/LLM scratch+CJK+orphan filtering, Unicode hyphen `‑` normalization (`normalizeSoftHyphens` / `normalizeUnicodeGraphKey`), `sanitizeObservationOrSummaryXml`, and swapped dead `gemini-2.5-flash` for `gemini-3.1-flash-lite-preview`.
-
-### v3.1 (2026-11-08)
-- **Maintenance Lock Mode (`--lock` & `--unlock`)**, **CJK Foreign Language & Hallucination Gate**, and **Audit CJK Candidate Reporting**.
-
-### v3.0 (2026-11-07)
-- **Zero-Token Provenance & Hallucination Audit (`--audit`)**, **Sentry-Style Error Fingerprinting & 5-Layer Atomic Deduplication (`--dedup`)**, **5-Layer Atomic Rename (`--rename`)**, **Cold Graveyard (`~/.agentmemory/graveyard.jsonl`) & `--restore`**, and **Real `iii-engine` RAM Optimization (`--optimize-ram`) & `parseAttrs` XML Self-Patch**.
-
-### v2.2 (2026-11-05)
-- **Zero-Token Incremental Log Inspector (`--logs` & `--heal`, #1662 / #1674)**, **Smart AI Router v2.2 Truncated Reply Failover (#1495) & Surrogate-Safe Slicing (#1598)**, and **5-Layer `--delete` with Facet Cleanup (#1642)**.
+*Earlier history (`v2.0–v4.4`): see `git log`.*
