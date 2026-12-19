@@ -1,57 +1,57 @@
 ---
 name: agentmemory-graph-linker
-description: Hybrid neuro-symbolic companion skill for AgentMemory (v4.5, Gemini 4 Hydrogen, @agentmemory/agentmemory@0.9.35 compacted 64-shard schema 5 + schema 2/3/4 compatibility). Runs zero-token graph audits (--audit), page/global read-budget simulation (--simulate-budget [--global]), safe redundant edge compaction (--compact-edges [--global]), tombstone/empty-root/orphan reclamation (--reclaim-dead), Cold Graveyard gzip rotation & restore (--graveyard-compact / --restore --from-archive), compact clustered synonym/link batching (--suggest-merges / --suggest-links --pair-mode), zero-risk auto-safe merging (--auto-safe), one-shot apply-and-compact cycles (--apply-and-compact / --cycle), 5-layer atomic alias merges (--merge-plan), bi-temporal relation linking (--apply-temporal), maintenance locking (--lock / --unlock), RAM/log healing (--optimize-ram / --heal / --logs), zero-token linking fallback (--beautify / --auto), clean JSON stdout (--quiet / --json / --minify), and mandatory verification (--verify-json [--strict]).
+description: Hybrid neuro-symbolic companion skill for AgentMemory (v4.5.2, Gemini Helium & Hydrogen safe, @agentmemory/agentmemory@0.9.35–0.9.37 compacted 64-shard schema 5 + schema 2/3/4 compatibility). Runs one-command closed-loop graph maintenance (--maintain [--compact-graveyard] [--graveyard-days N]), zero-token audits (--audit), read-budget simulation (--simulate-budget [--global]), safe redundant edge compaction (--compact-edges [--global]), tombstone/empty-root/orphan reclamation (--reclaim-dead), Cold Graveyard gzip rotation & restore (--graveyard-compact / --restore --from-archive), noise-filtered synonym/link batching (--suggest-merges / --suggest-links --pair-mode), zero-risk auto-safe merging (--auto-safe), guarded apply-and-compact cycles (--apply-and-compact / --cycle), 5-layer atomic alias merges (--merge-plan), existing-endpoint bi-temporal linking (--apply-temporal), maintenance locking (--lock / --unlock), RAM/log healing (--optimize-ram / --heal / --logs), zero-token linking fallback (--beautify / --auto), clean JSON stdout (--quiet / --json / --minify), and mandatory verification (--verify-json [--strict]).
 user-invocable: true
 ---
 
-# AgentMemory Knowledge Graph Linker, Semantic Planner, Edge Compactor & RAM Optimizer (v4.5)
+# AgentMemory Knowledge Graph Linker, Semantic Planner, Edge Compactor & RAM Optimizer (v4.5.2)
 
 > **Companion Skill for [AgentMemory (`rohitg00/agentmemory`)](https://github.com/rohitg00/agentmemory)**  
-> Requires [`@agentmemory/agentmemory`](https://github.com/rohitg00/agentmemory) daemon (`0.9.35` / `0.9.34` / `0.9.33` / `iii 0.25.1`) and engine running locally. Distributed under the [MIT License](./LICENSE).
+> Requires [`@agentmemory/agentmemory`](https://github.com/rohitg00/agentmemory) daemon (`0.9.37` / `0.9.36` / `0.9.35` / `0.9.34` / `0.9.33` / `iii 0.25.1`) and engine running locally. Distributed under the [MIT License](./LICENSE).
 
-Hybrid Neuro-Symbolic skill upgraded for **v4.5 Compact 64-Shard Schema 5 & `@agentmemory/agentmemory@0.9.35` Compatibility** (while remaining backward compatible with schema 4, schema 3, and schema 2): supports 22-char `base64url` digests, 10-char build prefixes (`rn`/`re`/`rh`/`o`/`e`), inline posting arrays (`<= 32` IDs / `<= 4096` bytes on roots with linked-list overflow), derived record postings (omitting stored `.postings` on `schema: 5` records), and modulo-64 `SHORT_DIGEST_ALPHABET` sharding across `mem:graph:retrieval-data:shard:00..3f` — alongside `--reclaim-dead`, gzipped Cold Graveyard archival & edge/archive restore, `--compact-edges --global`, `413`-chunked `listScopeWithFallback`, real `budgetExhausted` verification gating in `--verify-json --strict`, `--suggest-merges --auto-safe`, `--suggest-links --pair-mode`, and single-pass `--apply-and-compact`.
+Hybrid Neuro-Symbolic skill upgraded for **v4.5.2 Helium-Proof Maintenance & Guardrails** on `@agentmemory/agentmemory@0.9.35–0.9.37` compact 64-shard `schema: 5` (plus `schema: 2/3/4` backward compatibility): combines a single-command closed-loop **`--maintain`** pipeline, hard symbolic merge/link guardrails (`evaluateMergeSafetyGuard` against disjoint basenames & numeric version mismatches, `existingOnly` endpoint protection in `--apply-temporal`, `function`/`file`/`library` plural exclusion), noise-filtered `--suggest-merges` / `--suggest-links --pair-mode`, `413`-chunked `listScopeWithFallback`, `--reclaim-dead`, gzipped Cold Graveyard rotation & restore, and strict `--verify-json --strict` verification gating.
 
-## Gemini 4 Hydrogen Workflow (Token-Efficient v4.5 Loop)
+## 2-Rail Helium-Proof Workflow
 
-### Phase 1 — Observe & Extract Compact Candidates (0 LLM tokens)
-1. **Baseline health & invariants**: Run `--status` and `--verify-json` (clean JSON stdout with OTel disabled by default; add `--minify` for single-line output).
-2. **Read-budget pressure check**: Run `--simulate-budget` (or `--simulate-budget --global` for store-wide weak edge discovery) to inspect `estimatedReads` vs `maxReads: 4096`, `headroomReads`, `hotHubs`, and candidate compactions.
-3. **Auto-safe pre-clean & compact synonym clusters**:
-   - `--dedup --auto-safe` (or `--merge-plan --auto-safe`): executes deterministic structural dedup PLUS zero-risk semantic merges (`compact_match_safe`, `plural_singular_safe`, `corroborated_high_sim` with numeric version guards) at 0 LLM tokens.
-   - `--suggest-merges [--limit N] [--min-score 0.60] [--clusters-only] [--full]`: defaults to **compact** output (`compact: true`) and groups connected duplicate pairs into `clusters` + `autoSafePlan` + `reviewClusterCount` so N-node synonyms resolve in one round.
-4. **Budget-aware link & pair discovery**:
-   - `--suggest-links [--limit N] [--pair-mode] [--full]`: deduplicates hubs into a single root `hubCatalog` (referencing `candidateHubIds` per item), distinguishes `trulyIsolatedCount` (`globalDegree === 0`) from `viewOnlyUnlinkedCount`, includes `budget` telemetry, and surfaces **`hubLeafGroups`** (pairs of `globalDeg === 2` leaves attached via `w <= 0.45` `related_to` edges to hot hubs — linking two such leaves lets `--compact-edges` delete both weak hub edges for `-4` net KV reads!).
-   - Pass `--pair-mode` when headroom near `4096` is tight to inspect only `trulyIsolated` (`globalDegree === 0`) nodes + `hubLeafGroups`.
-5. **Optional Maintenance Lock**: Run `--lock "<reason>"` before multi-step manual edits.
+### Guardrail Rules (Do Not Violate)
+1. **Default to Rail A (`--maintain`)** for routine cleanup/optimization — do not chain 5+ manual commands when one closed-loop command handles locking, dedup, auto-safe merges, edge compaction, boundary sweep, reclaim, and strict verification.
+2. **Never pass `--force`** on `--merge-plan` or `--apply-and-compact` unless the user explicitly asks to override `disjoint_file_basenames_blocked`, `conflicting_path_roots_blocked`, or `numeric_version_mismatch_blocked`.
+3. **Never invent new nodes** in `--apply-temporal` / `--apply-and-compact` links — missing endpoints are rejected (`unknown_source_endpoint:*` / `unknown_target_endpoint:*`) unless `--allow-new-nodes` is explicitly requested.
+4. **Never skip `--verify-json --strict`** after manual mutations (`--maintain` already releases its lock in `finally` and runs strict verification automatically).
 
-### Phase 2 — Hydrogen Semantic Review (Reasoning Layer)
-- Review the compact `clusters` (only `!allAutoSafe`) and `items` / `hubLeafGroups` directly:
-  - Merge true multi-node synonym clusters into `mergePlan` entries (`[{ "keep": "<winner_id>", "merge": ["<alias_id_1>", "<alias_id_2>"], "canonicalName": "..." }]`).
-  - Synthesize typed triples (`links`) prioritizing `trulyIsolated` nodes and `hubLeafGroups` leaf pairs (`leafA --(uses|implements|depends_on)--> leafB`) using typed relations (`implements`, `configures`, `replaces`, `caused_by`, `optimizes`, `fixes`, `depends_on`, `uses`, `imports`, `modifies`, `causes`).
-
-### Phase 3 — One-Shot Symbolic Execution (`--apply-and-compact`) & Store Reclamation
-Run merges, temporal links, edge compaction, ONE snapshot rebuild, budget diff, and verification in a **single command**:
+### Rail A — 1-Command Closed-Loop Maintenance (Default)
 ```bash
-node "$SCRIPT" --apply-and-compact --merges merges.json --links links.json --auto-safe --target-reads 3800 --limit 500
-# or single bundle file { mergePlan, links, autoSafeMerges } (add --dry-run to preview):
-node "$SCRIPT" --apply-and-compact bundle.json --dry-run
-```
-For deep RAM/disk hygiene after bulk deletes or upgrades:
-- `--reclaim-dead [--dry-run]`: purges `{ row: null, postings: [] }` retrieval tombstones, empty non-inventory roots, and orphaned `node-degree`/`name-index`/`edge-key` entries without overflowing `state::list_keys`.
-- `--compact-edges --global [--apply]`: compacts redundant `related_to` (`w <= 0.45`) edges across historical hubs outside the top-500 page while preserving `minDegree >= 2`.
-- `--graveyard-compact [--days 14] [--dry-run]`: gzips older `~/.agentmemory/graveyard.jsonl` rows into monthly `graveyard-archive-YYYY-MM.jsonl.gz` archives.
-Release manual lock with `--unlock` if you called `--lock`.
+SCRIPT=~/.gemini/config/skills/agentmemory-graph-linker/scripts/graph-linker.mjs
 
-### Phase 4 — Mandatory Verification Gate
-Always finish graph changes with `--verify-json` (or `--verify-json --strict` to enforce `budgetExhausted === false` under `maxReads: 4096`):
-```bash
-node ~/.gemini/config/skills/agentmemory-graph-linker/scripts/graph-linker.mjs --verify-json --strict
-```
-- **Exit `0` (`status: "verified"`)** iff `unlinkedCount === 0 && globalDeg0Count === 0 && incompleteRecords === 0 && auditReducible === 0 && (!strict || !budgetExhausted)` (`pageTruncated` from top-500 cursor pagination is reported cleanly without false-failing `strict`).
-- **Exit `1` (`status: "failed"`)** if any invariant or read-budget check fails—inspect `invariants` and `checks` before declaring completion.
+# Optional read-only preview (0 mutations, 0 locks):
+node "$SCRIPT" --maintain --dry-run --quiet --json
 
-### Zero-Token Fallback Compatibility (`--auto` / `--beautify`)
-When operating purely deterministically with 0 LLM tokens, `--beautify` (6 balanced thematic constellations + auto-lock + multi-pass sweep) and `--auto` (fast anchor linking) remain fully supported alongside `--dump` / `--apply`.
+# Execute closed-loop maintenance (auto-locks -> dedup -> autoSafe -> beautify -> budget compaction -> boundary beautify sweep -> reclaim-dead -> optional graveyard compact -> unlocks -> verify-json --strict):
+node "$SCRIPT" --maintain --compact-graveyard --graveyard-days 1 --target-reads 3750
+```
+- `--maintain` keeps JSON compact by default (omitting `compactedEdges` and `hotHubsAfter`; pass `--full` for verbose edge lists), automatically runs `beautify` a second time inside the lock if edge compaction isolates any view node, releases its temporary lock cleanly in `finally` before verification, and returns exit `0` (`status: "maintained"`) only when `--verify-json --strict` passes.
+
+### Rail B — Guided Semantic Merge & Typed Linking (Deep Review)
+1. **Extract noise-filtered candidates (0 LLM tokens)**:
+   ```bash
+   node "$SCRIPT" --suggest-merges --clusters-only --quiet --json
+   node "$SCRIPT" --suggest-links --pair-mode --quiet --json
+   ```
+   - Disjoint filenames (`ChatFeature.java` vs `InboxFeature.java`), `function`/`file`/`library` plurals (`plistlib.load` vs `plistlib.loads`), and attached numeric versions (`v0.9.36` vs `v0.9.37`) are filtered/un-auto-safed by default (`--include-noisy` opts back in for inspection).
+2. **Draft ID-only JSON payloads**:
+   - `merges.json`: `[{ "keep": "<winner_id>", "merge": ["<alias_id>"], "canonicalName": "..." }]` using exact IDs from `clusters` / `candidates`.
+   - `links.json`: `[{ "source": "<existing_id_or_name>", "target": "<existing_id_or_name>", "type": "uses|implements|depends_on|fixes|configures|...", "weight": 0.9 }]` referencing existing graph endpoints (`trulyIsolated` + `hubLeafGroups` leaf pairs).
+3. **One-shot apply + verify**:
+   ```bash
+   node "$SCRIPT" --apply-and-compact --merges merges.json --links links.json --auto-safe --target-reads 3750 --limit 500
+   node "$SCRIPT" --verify-json --strict
+   ```
+- Pass `--dry-run` on `--apply-and-compact` to preview first. Release manual `--lock` via `--unlock` only if you invoked `--lock` directly.
+- Additional manual maintenance tools when needed: `--reclaim-dead [--dry-run]`, `--compact-edges --global [--apply]`, `--graveyard-compact [--days N] [--dry-run]`.
+
+### Verification Exit Contract & Zero-Token Fallback
+- **`--verify-json [--strict]`**: Exit `0` (`status: "verified"`) iff `unlinkedCount === 0 && globalDeg0Count === 0 && incompleteRecords === 0 && auditReducible === 0 && (!strict || !budgetExhausted)` (`pageTruncated` from top-500 pagination does not false-fail `strict`); exit `1` otherwise.
+- **`--beautify` / `--auto`**: 0-LLM deterministic linking fallbacks remain fully supported (`--beautify` exposes clean constellation linking and can be invoked standalone or inside `--maintain`).
 
 ## Quick start (CLI reference)
 
@@ -69,16 +69,17 @@ node "$SCRIPT" --unlock
 # 3. Zero-token candidate extraction & read-budget simulation (clean JSON stdout)
 node "$SCRIPT" --audit [--days 14]
 node "$SCRIPT" --simulate-budget [--limit N] [--target-reads N] [--query-limit N] [--global]
-node "$SCRIPT" --suggest-merges [--limit N] [--min-score S] [--same-type-only] [--auto-safe] [--clusters-only] [--full] [--minify]
+node "$SCRIPT" --suggest-merges [--limit N] [--min-score S] [--same-type-only] [--auto-safe] [--clusters-only] [--include-noisy] [--full] [--minify]
 node "$SCRIPT" --suggest-links [--limit N] [--pair-mode] [--full] [--minify]
 
-# 4. Safe symbolic execution & one-shot cycle (5-layer KV + Cold Graveyard)
+# 4. Closed-loop maintenance & guarded symbolic execution (5-layer KV + Cold Graveyard)
+node "$SCRIPT" --maintain [--target-reads N] [--limit N] [--compact-graveyard] [--graveyard-days N] [--no-auto-safe] [--no-strict] [--full] [--dry-run] [--quiet] [--minify]
 node "$SCRIPT" --dedup [--auto-safe]
-node "$SCRIPT" --merge-plan '<json_or_file>' [--auto-safe] [--dry-run]
+node "$SCRIPT" --merge-plan '<json_or_file>' [--auto-safe] [--force] [--dry-run]
 node "$SCRIPT" --prune [--days 14] [--include-stale] [--include-hallucinations] [--no-hallucinations]
-node "$SCRIPT" --apply-temporal '<json_or_file>' [--dry-run]
+node "$SCRIPT" --apply-temporal '<json_or_file>' [--allow-new-nodes] [--dry-run]
 node "$SCRIPT" --compact-edges [--apply] [--global] [--target-reads N] [--limit N] [--query-limit N] [--full]
-node "$SCRIPT" --apply-and-compact ['<json_or_file>'] [--merges '<json_or_file>'] [--links '<json_or_file>'] [--auto-safe] [--target-reads N] [--limit N] [--dry-run] [--strict]
+node "$SCRIPT" --apply-and-compact ['<json_or_file>'] [--merges '<json_or_file>'] [--links '<json_or_file>'] [--auto-safe] [--force] [--allow-new-nodes] [--target-reads N] [--limit N] [--dry-run] [--strict]
 
 # 5. In-place rename, lossless Cold Graveyard compact/restore, dead KV reclamation & explicit delete
 node "$SCRIPT" --rename "Old Node Name or gn_id" "Clean New Name" [--type <new_type>]
@@ -100,14 +101,16 @@ node "$SCRIPT" --logs [--reset-cursor]
 node "$SCRIPT" --help          # or -h
 ```
 
-## Architecture & Hardening Highlights (v4.5)
+## Architecture & Hardening Highlights (v4.5.2)
 
 1. **Read-Budget Simulator & Safe Page/Global Edge Compaction (`edge-compactor.mjs`)**:
    - Models the exact `GraphIndexReader` `maxReads: 4096` (`8MB`) read cost across 500 `pageNodes`. Safely compacts redundant `related_to` (`weight <= 0.45`) hub edges (`page` or `--global` scope) while enforcing `minDegree >= 2` and preserving strong semantic edges (`fixes`, `depends_on`, `imports`, `modifies`, `uses`, `weight >= 0.8`).
-2. **Semantic Synonym Planning & Bi-Temporal Edges (`semantic-planner.mjs`)**:
-   - Combines 0-token structural/lexical similarity (`scoreSynonymPair`) with bounded 5-layer alias merging (`aliases <= 10`, `sourceObservationIds <= 24` under `MAX_POSTINGS=192`), cleans composite `mem:graph:membership` keys, and tracks bi-temporal versioning (`tvalid`, `tvalidEnd`, `supersedes`/`replaces`, `isLatest: false`, `supersededBy`).
-3. **Compact 64-Shard Schema 5 (`0.9.35`), Schema 2/3/4 Compatibility, Self-Patches & Tombstone-Free KV (`graph-linker.mjs`)**:
-   - Supports `@agentmemory/agentmemory@0.9.35` `schema: 5` (`22`-char `base64url` digests, `10`-char build prefix `:rn:`/`:re:`/`:rh:`/`:o:`/`:e:`, `INLINE_POSTING_IDS = 32` / `INLINE_POSTING_BYTES = 4096` inline root arrays with linked-list overflow, `storedRecord` omitting `.postings` with on-demand `storedPostings` derivation, and `SHORT_DIGEST_ALPHABET` modulo-64 routing across `mem:graph:retrieval-data:shard:00..3f`), plus full backward compatibility with `schema: 4`, `schema: 3`, and `schema: 2`.
+2. **Helium-Safe Semantic Guardrails & Bi-Temporal Edges (`semantic-planner.mjs`)**:
+   - `evaluateMergeSafetyGuard` blocks disjoint file basenames (`ChatFeature.java` vs `InboxFeature.java`, `querylog.json` vs `querylog.json.1`, `ITU-2020.icc` vs `ITU-709.icc`, `NSScrubber.h` vs `NSScrubberItemView.h`), conflicting absolute path roots (`conflicting_path_roots_blocked`: `/Users/.../Fonts` vs `/Library/Fonts`, `/System/Library/Fonts` vs `/Library/Fonts`, `~/a/config.json` vs `~/b/config.json`), and attached numeric/version mismatches (`v0.9.36` vs `v0.9.37`, `Python2` vs `Python3`) in both `--suggest-merges` pre-filtering (`--include-noisy` opts back in) and `--merge-plan` execution unless `--force` is set, while still merging equivalent home-path variants (`~/.../graph-linker.mjs` vs `/Users/.../graph-linker.mjs`, `/data/adb/agh/` vs `/data/adb/agh`).
+   - Excludes `function`, `file`, and `library` nodes from `plural_singular_safe` (protecting `plistlib.load` vs `plistlib.loads`), enforces `existingOnly: true` in `applyTemporalLinks` unless `--allow-new-nodes` is passed, bounds `aliases <= 10` / `sourceObservationIds <= 24`, cleans composite `mem:graph:membership` keys, and tracks bi-temporal versioning (`tvalid`, `tvalidEnd`, `isLatest: false`, `supersededBy`).
+3. **Closed-Loop `--maintain`, Compact 64-Shard Schema 5 (`0.9.35–0.9.37`), Self-Patches & Tombstone-Free KV (`graph-linker.mjs`)**:
+   - `runMaintainCycle` (`--maintain`) orchestrates lock -> `--dedup` -> `--auto-safe` merges -> `--beautify` -> read-budget compaction (`--target-reads 3750` default) -> automatic post-compaction `beautifySweep` -> `--reclaim-dead` -> optional `--compact-graveyard --graveyard-days N` -> lock release in `finally` -> `--verify-json --strict`.
+   - Supports `@agentmemory/agentmemory@0.9.35–0.9.37` `schema: 5` (`22`-char `base64url` digests, `10`-char build prefix `:rn:`/`:re:`/`:rh:`/`:o:`/`:e:`, `INLINE_POSTING_IDS = 32` / `INLINE_POSTING_BYTES = 4096` inline root arrays with linked-list overflow, `storedRecord` omitting `.postings` with on-demand `storedPostings` derivation, and `SHORT_DIGEST_ALPHABET` modulo-64 routing across `mem:graph:retrieval-data:shard:00..3f`), plus full backward compatibility with `schema: 4`, `schema: 3`, and `schema: 2`.
    - `resolveRetrievalDataBinPaths` scans all shard `.bin` snapshots (`mem%3Agraph%3Aretrieval-data%3Ashard%3A00..3f.bin`) with optional `:generation:<uuid>` suffixes; `--verify-json` and `--status` expose `indexSchema` and `singleScopeBytes`.
    - `applySystemAndRamPatches` patches all 10 `0.9.33`/`0.9.34`/`0.9.35` anchors: `maxReads: 4096`, `parseAttrs` & `parseTemporalGraphXml` XML decoding, `extractGraphHeuristics` noise/orphan guards, `MAX_HEURISTIC_EDGES_PER_OBS = 4`, `mem::graph-extract` `obsIds.slice(-32)` audit cap, and dual-path `maintenance.lock` guards (`AGENTMEMORY_DATA_DIR` + `~/.agentmemory`) in both `mem::graph-extract` and `event::session::stopped`.
    - `createApplyRetrievalRecord` uses `kvDelete` instead of `{ row: null, postings: [] }` tombstones and prunes empty non-inventory roots; `--reclaim-dead` sweeps historical tombstones/empty roots safely without triggering 64 MiB `state::list_keys` overflows.
@@ -121,7 +124,7 @@ node "$SCRIPT" --help          # or -h
 
 ## See also
 
-- [REFERENCE.md](REFERENCE.md) for the `4096` read-budget simulator & compactor math, 5-layer KV engine (`MAX_POSTINGS=192`, compacted 64-shard schema 5 + schema 2/3/4), semantic dedup & bi-temporal schema, Task-Aware Smart Router tiers, and v4.5 changelog.
+- [REFERENCE.md](REFERENCE.md) for the `4096` read-budget simulator & compactor math, 5-layer KV engine (`MAX_POSTINGS=192`, compacted 64-shard schema 5 + schema 2/3/4), semantic safety guardrails & bi-temporal schema, Task-Aware Smart Router tiers, and v4.5.2 changelog.
 - [scripts/graph-linker.mjs](scripts/graph-linker.mjs) for the CLI entrypoint and verification gate (`--verify-json`).
 - [scripts/edge-compactor.mjs](scripts/edge-compactor.mjs) for read-budget simulation and redundant edge compaction.
 - [scripts/semantic-planner.mjs](scripts/semantic-planner.mjs) for synonym candidate scoring, alias merging, link batching, and bi-temporal application.

@@ -44,6 +44,7 @@ import {
   listGraveyardArchivePaths,
   evaluateVerifyInvariants,
   runVerifyJson,
+  runMaintainCycle,
   parseFlagString,
   findPositionalPayloadArg,
   installSdkLogGuard
@@ -167,8 +168,8 @@ test("classifyNodeDomain and determineSemanticRelation classify domains and rela
   );
 });
 
-test("evaluateVerifyInvariants and runVerifyJson enforce non-destructive v4.5 verification gates", async () => {
-  assert.equal(VERSION, "4.5");
+test("evaluateVerifyInvariants and runVerifyJson enforce non-destructive v4.5.2 verification gates", async () => {
+  assert.equal(VERSION, "4.5.2");
   // Backward-compatible fallback when budgetExhausted is omitted
   assert.equal(
     evaluateVerifyInvariants(
@@ -288,7 +289,7 @@ test("evaluateVerifyInvariants and runVerifyJson enforce non-destructive v4.5 ve
     );
 
     assert.equal(report.status, "verified");
-    assert.equal(report.version, "4.5");
+    assert.equal(report.version, "4.5.2");
     assert.equal(report.invariants.unlinkedCount, 0);
     assert.equal(report.invariants.globalDeg0Count, 0);
     assert.equal(report.invariants.incompleteRecords, 0);
@@ -325,7 +326,7 @@ test("evaluateVerifyInvariants and runVerifyJson enforce non-destructive v4.5 ve
   assert.equal(schema3Report.invariants.singleScopeBytes, 524288);
 });
 
-test("CLI --help prints v4.5 usage and unknown flags exit non-zero without touching live DB", async () => {
+test("CLI --help prints v4.5.2 usage and unknown flags exit non-zero without touching live DB", async () => {
   const isolatedDataDir = path.join(os.tmpdir(), `agm-isolated-${process.pid}`);
   const isolatedEnv = {
     ...process.env,
@@ -336,7 +337,8 @@ test("CLI --help prints v4.5 usage and unknown flags exit non-zero without touch
   const { stdout } = await execFileAsync(process.execPath, [GRAPH_LINKER_PATH, "--help"], {
     env: isolatedEnv
   });
-  assert.match(stdout, /AgentMemory Graph Linker v4\.5/);
+  assert.match(stdout, /AgentMemory Graph Linker v4\.5\.2/);
+  assert.match(stdout, /--maintain/);
   assert.match(stdout, /--verify-json/);
   assert.match(stdout, /--simulate-budget/);
   assert.match(stdout, /--compact-edges/);
@@ -360,7 +362,7 @@ test("CLI --help prints v4.5 usage and unknown flags exit non-zero without touch
     (err) => {
       assert.notEqual(err.code, 0);
       assert.match(err.stderr, /Unknown flag: --not-a-valid-flag/);
-      assert.match(err.stderr, /AgentMemory Graph Linker v4\.5/);
+      assert.match(err.stderr, /AgentMemory Graph Linker v4\.5\.2/);
       return true;
     }
   );
@@ -1372,6 +1374,185 @@ test("v4.5 reclaimDeadRetrievalAndOrphanKeys and resolveRetrievalDataBinPaths ha
   } finally {
     if (prevDataDir === undefined) delete process.env.AGENTMEMORY_DATA_DIR;
     else process.env.AGENTMEMORY_DATA_DIR = prevDataDir;
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test("v4.5.2 runMaintainCycle supports zero-mutation dry-run, closed-loop maintenance, post-compact beautify sweep, and finally lock release", async () => {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "agm-maintain-test-"));
+  const lockPath = path.join(tmpDir, ".graph-linker-maintenance.lock");
+  const graveyardPath = path.join(tmpDir, "graveyard.jsonl");
+  const mockEngine = { async kvList() { return []; }, async kvGet() { return null; } };
+
+  try {
+    let liveMutatedCalls = 0;
+    const dryDeps = {
+      engine: mockEngine,
+      secret: "mock-secret",
+      baseUrl: "http://mock.local",
+      graveyardPath,
+      maintenanceLockPath: lockPath,
+      applyPatchesFn: () => { liveMutatedCalls += 1; },
+      dedupFn: async () => { liveMutatedCalls += 1; return {}; },
+      mergePlanFn: async () => { liveMutatedCalls += 1; return {}; },
+      beautifyFn: async () => { liveMutatedCalls += 1; return {}; },
+      compactEdgesFn: async () => { liveMutatedCalls += 1; return {}; },
+      verifyFn: async () => ({ status: "verified", checks: { strictBudgetOk: true } }),
+      budgetSimFn: async () => ({
+        estimatedReads: 3900,
+        maxReads: 4096,
+        wouldTruncate: false,
+        headroomReads: 196,
+        candidateCount: 2
+      }),
+      reclaimFn: async (_e, opts) => ({
+        status: opts.dryRun ? "dry_run" : "reclaimed",
+        totalKeysDeleted: 0,
+        tombstoneNodesFound: 1
+      }),
+      autoSafeScanFn: async () => ({
+        autoSafePlan: [{ keep: "n1", merge: "n2" }]
+      }),
+      compactGraveyardFn: () => ({ status: "dry_run", archivedCount: 3 })
+    };
+
+    const dryReport = await runMaintainCycle(dryDeps, {
+      dryRun: true,
+      compactGraveyard: true,
+      graveyardDays: 1
+    });
+    assert.equal(dryReport.status, "dry_run");
+    assert.equal(dryReport.version, "4.5.2");
+    assert.equal(dryReport.dryRun, true);
+    assert.equal(dryReport.autoSafeCandidateCount, 1);
+    assert.equal(dryReport.reclaimPreview.status, "dry_run");
+    assert.equal(dryReport.graveyardPreview.status, "dry_run");
+    assert.equal(liveMutatedCalls, 0);
+    assert.equal(fs.existsSync(lockPath), false);
+
+    let beautifyCalls = 0;
+    let verifySawLock = null;
+    const callOrder = [];
+    const liveDeps = {
+      engine: mockEngine,
+      secret: "mock-secret",
+      baseUrl: "http://mock.local",
+      graveyardPath,
+      maintenanceLockPath: lockPath,
+      rebuildFn: async () => {},
+      applyPatchesFn: () => { callOrder.push("patches"); },
+      dedupFn: async () => {
+        callOrder.push("dedup");
+        assert.equal(fs.existsSync(lockPath), true, "lock must be held during dedup");
+        return { mergedCount: 1 };
+      },
+      autoSafeScanFn: async () => ({
+        autoSafePlan: [{ keep: "k1", merge: "m1" }]
+      }),
+      mergePlanFn: async () => {
+        callOrder.push("autoSafeMerges");
+        return { mergedCount: 1 };
+      },
+      queryGraphFn: async () => ({ unlinked: [{ id: "u_leaf" }] }),
+      beautifyFn: async (_secret, opts) => {
+        beautifyCalls += 1;
+        callOrder.push(`beautify_${beautifyCalls}`);
+        assert.equal(opts.quiet, true);
+        assert.equal(opts.skipLock, true);
+        assert.equal(fs.existsSync(lockPath), true, "lock must remain held during beautify");
+        return { createdEdges: 1 };
+      },
+      budgetSimFn: async () => ({
+        estimatedReads: 4200,
+        maxReads: 4096,
+        wouldTruncate: true,
+        headroomReads: -104,
+        candidateCount: 4
+      }),
+      compactEdgesFn: async () => {
+        callOrder.push("compactEdges");
+        return {
+          status: "compacted",
+          compactedCount: 3,
+          estimatedReadsBefore: 4200,
+          estimatedReadsAfter: 3800,
+          compactedEdges: [{ id: "ge_1" }],
+          hotHubsAfter: [{ id: "h1" }]
+        };
+      },
+      reclaimFn: async (_e, opts) => {
+        callOrder.push("reclaim");
+        assert.equal(opts.dryRun, false);
+        return { status: "reclaimed", totalKeysDeleted: 5 };
+      },
+      compactGraveyardFn: (opts) => {
+        callOrder.push("graveyardCompact");
+        assert.equal(opts.days, 1);
+        assert.equal(opts.dryRun, false);
+        return { status: "compacted", archivedCount: 2 };
+      },
+      verifyFn: async () => {
+        verifySawLock = fs.existsSync(lockPath);
+        callOrder.push("verify");
+        return { status: "verified" };
+      }
+    };
+
+    const liveReport = await runMaintainCycle(liveDeps, {
+      dryRun: false,
+      compactGraveyard: true,
+      graveyardDays: 1,
+      targetMaxReads: 3750
+    });
+    assert.equal(liveReport.status, "maintained");
+    assert.equal(liveReport.version, "4.5.2");
+    assert.equal(liveReport.lockReleased, true);
+    assert.equal(liveReport.steps.compaction.compactedCount, 3);
+    assert.equal(liveReport.steps.compaction.estimatedReadsBefore, 4200);
+    assert.equal(liveReport.steps.compaction.estimatedReadsAfter, 3800);
+    assert.equal("compactedEdges" in liveReport.steps.compaction, false);
+    assert.equal("hotHubsAfter" in liveReport.steps.compaction, false);
+    assert.equal(verifySawLock, false, "maintenance lock must be released before final verification");
+    assert.equal(beautifyCalls, 2, "must sweep newly unlinked view nodes created by compaction");
+    assert.deepEqual(callOrder, [
+      "patches",
+      "dedup",
+      "autoSafeMerges",
+      "beautify_1",
+      "compactEdges",
+      "beautify_2",
+      "reclaim",
+      "graveyardCompact",
+      "verify"
+    ]);
+    assert.equal(fs.existsSync(lockPath), false);
+
+    const fullReport = await runMaintainCycle(liveDeps, {
+      dryRun: false,
+      compactGraveyard: true,
+      graveyardDays: 1,
+      targetMaxReads: 3750,
+      full: true
+    });
+    assert.deepEqual(fullReport.steps.compaction.compactedEdges, [{ id: "ge_1" }]);
+    assert.deepEqual(fullReport.steps.compaction.hotHubsAfter, [{ id: "h1" }]);
+    assert.equal(fs.existsSync(lockPath), false);
+
+    await assert.rejects(
+      runMaintainCycle(
+        {
+          ...liveDeps,
+          dedupFn: async () => {
+            assert.equal(fs.existsSync(lockPath), true);
+            throw new Error("simulated dedup failure");
+          }
+        },
+        { dryRun: false }
+      ),
+      /simulated dedup failure/
+    );
+    assert.equal(fs.existsSync(lockPath), false, "finally must remove lock even on error");
+  } finally {
     fs.rmSync(tmpDir, { recursive: true, force: true });
   }
 });

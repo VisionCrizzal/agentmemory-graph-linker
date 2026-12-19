@@ -8,6 +8,7 @@ import {
   MAX_NODE_ALIASES,
   MAX_NODE_SOURCE_OBS,
   PLANNER_VERSION,
+  evaluateMergeSafetyGuard,
   scoreSynonymPair,
   classifyAutoSafeMerge,
   findSemanticDuplicateCandidates,
@@ -639,8 +640,8 @@ test("runApplyAndCompactCycle executes autoSafe merges, temporal links, edge com
   }
 });
 
-test("v4.5 PLANNER_VERSION and applySemanticMergePlan clean composite mem:graph:membership keys", async () => {
-  assert.equal(PLANNER_VERSION, "4.5");
+test("v4.5.2 PLANNER_VERSION and applySemanticMergePlan clean composite mem:graph:membership keys", async () => {
+  assert.equal(PLANNER_VERSION, "4.5.2");
 
   const nodes = [
     { id: "gn_keep", type: "concept", name: "KeepNode", aliases: [], sourceObservationIds: ["o1"], properties: {} },
@@ -668,6 +669,302 @@ test("v4.5 PLANNER_VERSION and applySemanticMergePlan clean composite mem:graph:
     assert.equal(await engine.kvGet("mem:graph:membership", nameIdxKey), null);
     assert.equal(await engine.kvGet("mem:graph:membership", "gn_merge"), null);
     assert.deepEqual(await engine.kvGet("mem:graph:membership", keepAdjKey), { buildId: "b1", revision: 1 });
+  } finally {
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test("v4.5.2 findSemanticDuplicateCandidates filters disjoint basenames and numeric mismatches unless includeNoisy", async () => {
+  const nodes = [
+    { id: "hub1", type: "concept", name: "Shared Hub", aliases: [], sourceObservationIds: ["o1"] },
+    { id: "f_chat", type: "file", name: "/src/ChatFeature.java", aliases: [], sourceObservationIds: ["o1"] },
+    { id: "f_inbox", type: "file", name: "/src/InboxFeature.java", aliases: [], sourceObservationIds: ["o1"] },
+    { id: "f_icc1", type: "file", name: "/profiles/ITU-2020.icc", aliases: [], sourceObservationIds: ["o1"] },
+    { id: "f_icc2", type: "file", name: "/profiles/ITU-709.icc", aliases: [], sourceObservationIds: ["o1"] },
+    { id: "f_ql1", type: "file", name: "/logs/querylog.json", aliases: [], sourceObservationIds: ["o1"] },
+    { id: "f_ql2", type: "file", name: "/logs/querylog.json.1", aliases: [], sourceObservationIds: ["o1"] },
+    { id: "f_ns1", type: "file", name: "/sdk/NSScrubber.h", aliases: [], sourceObservationIds: ["o1"] },
+    { id: "f_ns2", type: "file", name: "/sdk/NSScrubberItemView.h", aliases: [], sourceObservationIds: ["o1"] },
+    { id: "s_v36", type: "software", name: "AgentMemory v0.9.36", aliases: [], sourceObservationIds: ["o1"] },
+    { id: "s_v37", type: "software", name: "AgentMemory v0.9.37", aliases: [], sourceObservationIds: ["o1"] },
+    { id: "f_gl1", type: "file", name: "~/tools/graph-linker.mjs", aliases: [], sourceObservationIds: ["o1"] },
+    { id: "f_gl2", type: "file", name: "/Users/dev/tools/graph-linker.mjs", aliases: [], sourceObservationIds: ["o1"] }
+  ];
+  const edges = nodes
+    .filter((n) => n.id !== "hub1")
+    .map((n, idx) => ({
+      id: `e_${idx}`,
+      sourceNodeId: n.id,
+      targetNodeId: "hub1",
+      type: "related_to",
+      weight: 0.7,
+      isLatest: true
+    }));
+
+  const engine = createSemanticMockEngine({ nodes, edges });
+  const defaultRes = await findSemanticDuplicateCandidates(
+    { engine },
+    { minScore: 0.3, compact: false }
+  );
+  assert.equal(defaultRes.filteredNoisy, true);
+
+  const pairIds = new Set(
+    defaultRes.candidates.map((c) => [c.nodeA.id, c.nodeB.id].sort().join("|"))
+  );
+  assert.equal(pairIds.has("f_chat|f_inbox"), false);
+  assert.equal(pairIds.has("f_icc1|f_icc2"), false);
+  assert.equal(pairIds.has("f_ql1|f_ql2"), false);
+  assert.equal(pairIds.has("f_ns1|f_ns2"), false);
+  assert.equal(pairIds.has("s_v36|s_v37"), false);
+  assert.equal(pairIds.has("f_gl1|f_gl2"), true);
+
+  const noisyRes = await findSemanticDuplicateCandidates(
+    { engine },
+    { minScore: 0.3, includeNoisy: true, compact: false }
+  );
+  assert.equal(noisyRes.filteredNoisy, false);
+  const noisyPairIds = new Set(
+    noisyRes.candidates.map((c) => [c.nodeA.id, c.nodeB.id].sort().join("|"))
+  );
+  assert.equal(noisyPairIds.has("s_v36|s_v37"), true);
+});
+
+test("v4.5.2 classifyAutoSafeMerge excludes function, file, and library from plural_singular_safe", async () => {
+  const nodes = [
+    { id: "fn1", type: "function", name: "plistlib.load", aliases: [], sourceObservationIds: ["o1"] },
+    { id: "fn2", type: "function", name: "plistlib.loads", aliases: [], sourceObservationIds: ["o1"] },
+    { id: "lib1", type: "library", name: "request", aliases: [], sourceObservationIds: ["o1"] },
+    { id: "lib2", type: "library", name: "requests", aliases: [], sourceObservationIds: ["o1"] },
+    { id: "con1", type: "concept", name: "plugin script", aliases: [], sourceObservationIds: ["o1"] },
+    { id: "con2", type: "concept", name: "plugin scripts", aliases: [], sourceObservationIds: ["o1"] }
+  ];
+  const engine = createSemanticMockEngine({ nodes, edges: [] });
+  const res = await findSemanticDuplicateCandidates({ engine }, { minScore: 0.5, compact: false });
+
+  const findPair = (a, b) =>
+    res.candidates.find((c) => [c.nodeA.id, c.nodeB.id].sort().join("|") === [a, b].sort().join("|"));
+
+  const fnPair = findPair("fn1", "fn2");
+  assert.ok(fnPair);
+  assert.equal(fnPair.autoSafe, false);
+
+  const libPair = findPair("lib1", "lib2");
+  assert.ok(libPair);
+  assert.equal(libPair.autoSafe, false);
+
+  const conPair = findPair("con1", "con2");
+  assert.ok(conPair);
+  assert.equal(conPair.autoSafe, true);
+  assert.equal(conPair.autoReason, "plural_singular_safe");
+  assert.equal(res.autoSafePlan.length, 1);
+  assert.deepEqual([res.autoSafePlan[0].keep, res.autoSafePlan[0].merge].sort(), ["con1", "con2"]);
+});
+
+test("v4.5.2 applySemanticMergePlan blocks disjoint basenames and numeric mismatches unless force is set", async () => {
+  assert.deepEqual(
+    evaluateMergeSafetyGuard(
+      { type: "file", name: "/src/ChatFeature.java" },
+      { type: "file", name: "/src/InboxFeature.java" }
+    ),
+    { allowed: false, reason: "disjoint_file_basenames_blocked" }
+  );
+  assert.deepEqual(
+    evaluateMergeSafetyGuard(
+      { type: "concept", name: "Python2" },
+      { type: "concept", name: "Python3" }
+    ),
+    { allowed: false, reason: "numeric_version_mismatch_blocked" }
+  );
+  assert.deepEqual(
+    evaluateMergeSafetyGuard(
+      { type: "file", name: "/data/adb/agh/" },
+      { type: "file", name: "/data/adb/agh" }
+    ),
+    { allowed: true, reason: null }
+  );
+
+  const nodes = [
+    { id: "f1", type: "file", name: "/src/ChatFeature.java", aliases: [], sourceObservationIds: ["o1"], properties: {} },
+    { id: "f2", type: "file", name: "/src/InboxFeature.java", aliases: [], sourceObservationIds: ["o2"], properties: {} },
+    { id: "v1", type: "software", name: "AgentMemory v0.9.36", aliases: [], sourceObservationIds: ["o3"], properties: {} },
+    { id: "v2", type: "software", name: "AgentMemory v0.9.37", aliases: [], sourceObservationIds: ["o4"], properties: {} }
+  ];
+  const engine = createSemanticMockEngine({ nodes, edges: [] });
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "agm-guard-test-"));
+  const graveyardPath = path.join(tmpDir, "graveyard.jsonl");
+  try {
+    const blocked = await applySemanticMergePlan(
+      { engine, graveyardPath, rebuildSnapshot: async () => {} },
+      [
+        { keep: "f1", merge: "f2" },
+        { keep: "v1", merge: "v2" }
+      ],
+      { graveyardPath }
+    );
+    assert.equal(blocked.mergedCount, 0);
+    assert.equal(blocked.skippedCount, 2);
+    assert.deepEqual(
+      blocked.results.map((r) => r.reason),
+      ["disjoint_file_basenames_blocked", "numeric_version_mismatch_blocked"]
+    );
+
+    const forced = await applySemanticMergePlan(
+      { engine, graveyardPath, rebuildSnapshot: async () => {} },
+      [
+        { keep: "f1", merge: "f2" },
+        { keep: "v1", merge: "v2" }
+      ],
+      { graveyardPath, force: true }
+    );
+    assert.equal(forced.mergedCount, 2);
+    assert.equal(forced.skippedCount, 0);
+  } finally {
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test("v4.5.2 applyTemporalLinks rejects ghost endpoints by default unless allowCreateNodes is true", async () => {
+  const nodes = [
+    { id: "n1", type: "concept", name: "ExistingA", aliases: [], sourceObservationIds: ["o1"] },
+    { id: "n2", type: "concept", name: "ExistingB", aliases: [], sourceObservationIds: ["o2"] }
+  ];
+  const engine = createSemanticMockEngine({ nodes, edges: [] });
+
+  const rejectedTarget = await applyTemporalLinks(
+    { engine },
+    [{ source: "ExistingA", target: "GhostTarget", type: "uses" }]
+  );
+  assert.equal(rejectedTarget.appliedEdgesCount, 0);
+  assert.equal(rejectedTarget.rejectedCount, 1);
+  assert.equal(rejectedTarget.rejected[0].reason, "unknown_target_endpoint:GhostTarget");
+
+  const rejectedSource = await applyTemporalLinks(
+    { engine },
+    [{ source: "GhostSource", target: "ExistingB", type: "uses" }]
+  );
+  assert.equal(rejectedSource.appliedEdgesCount, 0);
+  assert.equal(rejectedSource.rejectedCount, 1);
+  assert.equal(rejectedSource.rejected[0].reason, "unknown_source_endpoint:GhostSource");
+
+  const allowedDryRun = await applyTemporalLinks(
+    { engine },
+    [{ source: "ExistingA", target: "GhostTarget", type: "uses" }],
+    { dryRun: true, allowCreateNodes: true }
+  );
+  assert.equal(allowedDryRun.rejectedCount, 0);
+  assert.equal(allowedDryRun.validCount, 1);
+});
+
+test("v4.5.2 hasConflictingPathRoots blocks home-vs-system and distinct absolute path roots while allowing ~ vs /Users/<user>", async () => {
+  assert.deepEqual(
+    evaluateMergeSafetyGuard(
+      { type: "file", name: "/Users/crydamoure/Library/Fonts" },
+      { type: "file", name: "/Library/Fonts" }
+    ),
+    { allowed: false, reason: "conflicting_path_roots_blocked" }
+  );
+  assert.deepEqual(
+    evaluateMergeSafetyGuard(
+      { type: "file", name: "/System/Library/Fonts" },
+      { type: "file", name: "/Library/Fonts" }
+    ),
+    { allowed: false, reason: "conflicting_path_roots_blocked" }
+  );
+  assert.deepEqual(
+    evaluateMergeSafetyGuard(
+      { type: "file", name: "~/a/config.json" },
+      { type: "file", name: "~/b/config.json" }
+    ),
+    { allowed: false, reason: "conflicting_path_roots_blocked" }
+  );
+  assert.deepEqual(
+    evaluateMergeSafetyGuard(
+      { type: "file", name: "~/Library/Fonts" },
+      { type: "file", name: "/Users/crydamoure/Library/Fonts" }
+    ),
+    { allowed: true, reason: null }
+  );
+  assert.deepEqual(
+    evaluateMergeSafetyGuard(
+      { type: "file", name: "/data/adb/agh/" },
+      { type: "file", name: "/data/adb/agh" }
+    ),
+    { allowed: true, reason: null }
+  );
+
+  // Direct classifyAutoSafeMerge check
+  const directBlocked = classifyAutoSafeMerge(
+    { id: "p_usr", type: "file", name: "/Users/crydamoure/Library/Fonts" },
+    { id: "p_sys", type: "file", name: "/Library/Fonts" },
+    { norm: "/Users/crydamoure/Library/Fonts", pathLike: true, base: "Library/Fonts", compact: "libraryfonts", stem: "Fonts", rawTokens: ["library", "fonts"] },
+    { norm: "/Library/Fonts", pathLike: true, base: "/Library/Fonts", compact: "libraryfonts", stem: "Fonts", rawTokens: ["library", "fonts"] },
+    { score: 0.98, sharedObs: ["o1"], sharedNeighbors: ["hub1"] }
+  );
+  assert.equal(directBlocked.autoSafe, false);
+
+  const nodes = [
+    { id: "hub1", type: "concept", name: "Shared Anchor", aliases: [], sourceObservationIds: ["o1"] },
+    { id: "p_usr", type: "file", name: "/Users/crydamoure/Library/Fonts", aliases: [], sourceObservationIds: ["o1"], properties: {} },
+    { id: "p_sys", type: "file", name: "/Library/Fonts", aliases: [], sourceObservationIds: ["o1"], properties: {} },
+    { id: "p_tilde", type: "file", name: "~/Library/Fonts", aliases: [], sourceObservationIds: ["o1"], properties: {} },
+    { id: "p_sys2", type: "file", name: "/System/Library/Fonts", aliases: [], sourceObservationIds: ["o1"], properties: {} },
+    { id: "p_ha", type: "file", name: "~/a/config.json", aliases: [], sourceObservationIds: ["o1"], properties: {} },
+    { id: "p_hb", type: "file", name: "~/b/config.json", aliases: [], sourceObservationIds: ["o1"], properties: {} }
+  ];
+  const edges = nodes
+    .filter((n) => n.id !== "hub1")
+    .map((n, idx) => ({
+      id: `ep_${idx}`,
+      sourceNodeId: n.id,
+      targetNodeId: "hub1",
+      type: "related_to",
+      weight: 0.7,
+      isLatest: true
+    }));
+
+  const engine = createSemanticMockEngine({ nodes, edges });
+  const scan = await findSemanticDuplicateCandidates(
+    { engine },
+    { minScore: 0.3, compact: false }
+  );
+  const pairIds = new Set(
+    scan.candidates.map((c) => [c.nodeA.id, c.nodeB.id].sort().join("|"))
+  );
+  assert.equal(pairIds.has("p_sys|p_usr"), false);
+  assert.equal(pairIds.has("p_sys|p_tilde"), false);
+  assert.equal(pairIds.has("p_sys|p_sys2"), false);
+  assert.equal(pairIds.has("p_ha|p_hb"), false);
+  assert.equal(pairIds.has("p_tilde|p_usr"), true);
+
+  assert.equal(scan.autoSafePlan.length, 1);
+  assert.deepEqual([scan.autoSafePlan[0].keep, scan.autoSafePlan[0].merge].sort(), ["p_tilde", "p_usr"]);
+
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "agm-pathroot-test-"));
+  const graveyardPath = path.join(tmpDir, "graveyard.jsonl");
+  try {
+    const blockedMerge = await applySemanticMergePlan(
+      { engine, graveyardPath, rebuildSnapshot: async () => {} },
+      [
+        { keep: "p_usr", merge: "p_sys" },
+        { keep: "p_sys", merge: "p_sys2" },
+        { keep: "p_ha", merge: "p_hb" }
+      ],
+      { graveyardPath }
+    );
+    assert.equal(blockedMerge.mergedCount, 0);
+    assert.equal(blockedMerge.skippedCount, 3);
+    assert.deepEqual(
+      blockedMerge.results.map((r) => r.reason),
+      ["conflicting_path_roots_blocked", "conflicting_path_roots_blocked", "conflicting_path_roots_blocked"]
+    );
+
+    const forcedMerge = await applySemanticMergePlan(
+      { engine, graveyardPath, rebuildSnapshot: async () => {} },
+      [{ keep: "p_usr", merge: "p_sys" }],
+      { graveyardPath, force: true }
+    );
+    assert.equal(forcedMerge.mergedCount, 1);
+    assert.equal(forcedMerge.skippedCount, 0);
   } finally {
     fs.rmSync(tmpDir, { recursive: true, force: true });
   }

@@ -1,9 +1,10 @@
 #!/usr/bin/env node
 /**
- * AgentMemory Knowledge Graph Linker, Beautifier, Cleaner, Deduplicator & Healer (v4.5)
+ * AgentMemory Knowledge Graph Linker, Beautifier, Cleaner, Deduplicator & Healer (v4.5.2)
  * Hybrid Neuro-Symbolic / Verification-First & Token-Efficient Graph Toolkit for Antigravity
  *
  * Usage:
+ *   node graph-linker.mjs --maintain [--target-reads N] [--limit N] [--compact-graveyard] [--graveyard-days N] [--no-auto-safe] [--no-strict] [--full] [--dry-run] [--quiet|--json] [--minify]
  *   node graph-linker.mjs --status [--quiet|--json]
  *   node graph-linker.mjs --verify-json [--strict] [--quiet|--json]
  *   node graph-linker.mjs --lock   [<reason>]
@@ -25,11 +26,11 @@
  *   node graph-linker.mjs --auto
  *   node graph-linker.mjs --simulate-budget [--limit N] [--target-reads N] [--global] [--quiet|--json]
  *   node graph-linker.mjs --compact-edges [--apply] [--global] [--target-reads N] [--limit N] [--quiet|--json]
- *   node graph-linker.mjs --suggest-merges [--limit N] [--min-score S] [--same-type-only] [--auto-safe] [--clusters-only] [--full] [--minify]
- *   node graph-linker.mjs --merge-plan '<json_or_file>' [--auto-safe] [--dry-run] [--quiet|--json]
+ *   node graph-linker.mjs --suggest-merges [--limit N] [--min-score S] [--same-type-only] [--auto-safe] [--clusters-only] [--include-noisy] [--full] [--minify]
+ *   node graph-linker.mjs --merge-plan '<json_or_file>' [--auto-safe] [--force] [--dry-run] [--quiet|--json]
  *   node graph-linker.mjs --suggest-links [--limit N] [--pair-mode] [--full] [--minify]
- *   node graph-linker.mjs --apply-temporal '<json_or_file>' [--dry-run] [--quiet|--json]
- *   node graph-linker.mjs --apply-and-compact ['<json_or_file>'] [--merges '<json_or_file>'] [--links '<json_or_file>'] [--auto-safe] [--target-reads N] [--limit N] [--dry-run] [--strict] [--quiet|--json]
+ *   node graph-linker.mjs --apply-temporal '<json_or_file>' [--allow-new-nodes] [--dry-run] [--quiet|--json]
+ *   node graph-linker.mjs --apply-and-compact ['<json_or_file>'] [--merges '<json_or_file>'] [--links '<json_or_file>'] [--auto-safe] [--force] [--allow-new-nodes] [--target-reads N] [--limit N] [--dry-run] [--strict] [--quiet|--json]
  *   node graph-linker.mjs --help
  */
 
@@ -52,10 +53,11 @@ import {
   runApplyAndCompactCycle
 } from "./semantic-planner.mjs";
 
-const VERSION = "4.5";
+const VERSION = "4.5.2";
 
 const USAGE_TEXT = `AgentMemory Graph Linker v${VERSION}
 Usage:
+  node graph-linker.mjs --maintain [--target-reads N] [--limit N] [--compact-graveyard] [--graveyard-days N] [--no-auto-safe] [--no-strict] [--full] [--dry-run] [--quiet|--json] [--minify]
   node graph-linker.mjs --status [--quiet|--json]
   node graph-linker.mjs --verify-json [--strict] [--quiet|--json]
   node graph-linker.mjs --lock   [<reason>]
@@ -77,11 +79,11 @@ Usage:
   node graph-linker.mjs --auto
   node graph-linker.mjs --simulate-budget [--limit N] [--target-reads N] [--global] [--quiet|--json]
   node graph-linker.mjs --compact-edges [--apply] [--global] [--target-reads N] [--limit N] [--quiet|--json]
-  node graph-linker.mjs --suggest-merges [--limit N] [--min-score S] [--same-type-only] [--auto-safe] [--clusters-only] [--full] [--minify]
-  node graph-linker.mjs --merge-plan '<json_or_file>' [--auto-safe] [--dry-run] [--quiet|--json]
+  node graph-linker.mjs --suggest-merges [--limit N] [--min-score S] [--same-type-only] [--auto-safe] [--clusters-only] [--include-noisy] [--full] [--minify]
+  node graph-linker.mjs --merge-plan '<json_or_file>' [--auto-safe] [--force] [--dry-run] [--quiet|--json]
   node graph-linker.mjs --suggest-links [--limit N] [--pair-mode] [--full] [--minify]
-  node graph-linker.mjs --apply-temporal '<json_or_file>' [--dry-run] [--quiet|--json]
-  node graph-linker.mjs --apply-and-compact ['<json_or_file>'] [--merges '<json_or_file>'] [--links '<json_or_file>'] [--auto-safe] [--target-reads N] [--limit N] [--dry-run] [--strict] [--quiet|--json]
+  node graph-linker.mjs --apply-temporal '<json_or_file>' [--allow-new-nodes] [--dry-run] [--quiet|--json]
+  node graph-linker.mjs --apply-and-compact ['<json_or_file>'] [--merges '<json_or_file>'] [--links '<json_or_file>'] [--auto-safe] [--force] [--allow-new-nodes] [--target-reads N] [--limit N] [--dry-run] [--strict] [--quiet|--json]
   node graph-linker.mjs --help`;
 
 const HOME = os.homedir();
@@ -4402,18 +4404,20 @@ function pickBalancedInViewAnchor(node, pool, projectedDegree, domainId, rrIndex
   return tiedPool[rrIndex % tiedPool.length];
 }
 
-async function runBeautify(secret) {
-  console.log("🎨 [Beautify] Analyzing graph topology and thematic clusters...");
+async function runBeautify(secret, options = {}) {
+  const quiet = Boolean(options.quiet);
+  const skipLock = Boolean(options.skipLock);
+  if (!quiet) console.log("🎨 [Beautify] Analyzing graph topology and thematic clusters...");
   applySystemAndRamPatches({ tuneRamEnv: false });
 
-  const autoLocked = !fs.existsSync(MAINTENANCE_LOCK_PATH);
+  const autoLocked = !skipLock && !fs.existsSync(MAINTENANCE_LOCK_PATH);
   if (autoLocked) {
     try {
       fs.writeFileSync(
         MAINTENANCE_LOCK_PATH,
         JSON.stringify({ lockedAt: new Date().toISOString(), auto: true, op: "beautify" })
       );
-      console.log("🔒 [Maintenance Lock] Auto-locked background graph extraction");
+      if (!quiet) console.log("🔒 [Maintenance Lock] Auto-locked background graph extraction");
     } catch {}
   }
 
@@ -4478,9 +4482,11 @@ async function runBeautify(secret) {
     const clusterCounts = {};
     for (const d of THEMATIC_DOMAINS) clusterCounts[d.id] = 0;
 
-    console.log(
-      `🎨 [Beautify] Semantic linking ${unlinked.length} unlinked nodes to balanced in-view anchors...`
-    );
+    if (!quiet) {
+      console.log(
+        `🎨 [Beautify] Semantic linking ${unlinked.length} unlinked nodes to balanced in-view anchors...`
+      );
+    }
 
     for (let i = 0; i < unlinked.length; i++) {
       const node = unlinked[i];
@@ -4516,9 +4522,11 @@ async function runBeautify(secret) {
     }
 
     if (rels.length > 0) {
-      console.log(
-        `🎨 [Beautify] Injecting ${rels.length} balanced in-view relationships via DIRECT_GRAPH_XML...`
-      );
+      if (!quiet) {
+        console.log(
+          `🎨 [Beautify] Injecting ${rels.length} balanced in-view relationships via DIRECT_GRAPH_XML...`
+        );
+      }
       const BATCH_SIZE = 25;
       let added = 0;
       for (let i = 0; i < rels.length; i += BATCH_SIZE) {
@@ -4526,18 +4534,20 @@ async function runBeautify(secret) {
         const extractRes = await applyDirectXmlLinks(secret, [], chunk);
         added += extractRes.edgesAdded || 0;
       }
-      console.log(`🎨 [Beautify] Graph extraction completed: +${added} edges.`);
+      if (!quiet) console.log(`🎨 [Beautify] Graph extraction completed: +${added} edges.`);
       await rebuildSnapshot(secret);
     }
 
     for (let sweep = 0; sweep < 5; sweep++) {
       const current = await queryGraph(secret);
       if (current.unlinked.length === 0) break;
-      console.log(
-        `🎨 [Beautify Sweep ${sweep + 1}] Linking ${
-          current.unlinked.length
-        } newly surfaced boundary nodes...`
-      );
+      if (!quiet) {
+        console.log(
+          `🎨 [Beautify Sweep ${sweep + 1}] Linking ${
+            current.unlinked.length
+          } newly surfaced boundary nodes...`
+        );
+      }
       const sweepProj = new Map(current.nodes.map((n) => [n.id, n.degree || 0]));
       const sweepList = current.nodes.map((n, idx) => ({
         ...n,
@@ -4645,7 +4655,7 @@ async function runBeautify(secret) {
         }
       }
     } catch (err) {
-      console.warn("⚠️ [Beautify] Global isolated pass skipped:", err?.message || err);
+      if (!quiet) console.warn("⚠️ [Beautify] Global isolated pass skipped:", err?.message || err);
     } finally {
       if (engine?.worker?.shutdown) {
         await engine.worker.shutdown().catch(() => {});
@@ -4664,41 +4674,279 @@ async function runBeautify(secret) {
       ? (degValues.reduce((a, b) => a + b, 0) / degValues.length).toFixed(1)
       : 0;
 
-    console.log(
-      JSON.stringify(
-        {
-          status: "beautified",
-          version: VERSION,
-          unlinkedCount: final.unlinked.length,
-          sparseWarningActive:
-            final.unlinked.length > Math.floor(final.nodes.length * 0.1),
-          viewNodes: final.nodes.length,
-          viewEdges: final.edges.length,
-          truncated: Boolean(final.data?.truncated),
-          globalIsolatedBefore,
-          globalIsolatedLinked,
-          maxDegree: maxDeg,
-          avgDegree: avgDeg,
-          clusters: THEMATIC_DOMAINS.map((d) => ({
-            domain: d.label,
-            mainAnchor: d.anchor.name,
-            assignedNodes: clusterCounts[d.id] || 0
-          })),
-          edgeTypeDiversity: edgeTypeCounts
-        },
-        null,
-        2
-      )
-    );
+    const report = {
+      status: "beautified",
+      version: VERSION,
+      unlinkedCount: final.unlinked.length,
+      sparseWarningActive:
+        final.unlinked.length > Math.floor(final.nodes.length * 0.1),
+      viewNodes: final.nodes.length,
+      viewEdges: final.edges.length,
+      truncated: Boolean(final.data?.truncated),
+      globalIsolatedBefore,
+      globalIsolatedLinked,
+      maxDegree: maxDeg,
+      avgDegree: avgDeg,
+      clusters: THEMATIC_DOMAINS.map((d) => ({
+        domain: d.label,
+        mainAnchor: d.anchor.name,
+        assignedNodes: clusterCounts[d.id] || 0
+      })),
+      edgeTypeDiversity: edgeTypeCounts
+    };
+    if (!quiet) {
+      console.log(JSON.stringify(report, null, 2));
+    }
+    return report;
   } finally {
     if (autoLocked && fs.existsSync(MAINTENANCE_LOCK_PATH)) {
       try {
         fs.unlinkSync(MAINTENANCE_LOCK_PATH);
-        console.log("🔓 [Maintenance Lock] Auto-unlocked background graph extraction");
+        if (!quiet) console.log("🔓 [Maintenance Lock] Auto-unlocked background graph extraction");
       } catch {}
     }
   }
-  process.exit(0);
+}
+
+/**
+ * Closed-loop routine maintenance (--maintain):
+ * acquire lock -> dedup -> auto-safe merges -> beautify -> budget compaction
+ * -> post-compact beautify sweep -> reclaim-dead -> optional graveyard compact
+ * -> try/finally release lock -> mandatory --verify-json --strict.
+ */
+async function runMaintainCycle(deps = {}, options = {}) {
+  const secret = deps.secret ?? getSecret();
+  const baseUrl = deps.baseUrl || BASE_URL;
+  const fetchImpl = deps.fetchImpl || fetch;
+  const graveyardPath = deps.graveyardPath || GRAVEYARD_PATH;
+  const lockPath = deps.maintenanceLockPath || MAINTENANCE_LOCK_PATH;
+
+  const dryRun = Boolean(options.dryRun);
+  const targetMaxReads = Number.isFinite(Number(options.targetMaxReads))
+    ? Math.max(0, Number(options.targetMaxReads))
+    : 3750;
+  const limit = Number.isFinite(Number(options.limit))
+    ? Math.max(0, Math.floor(Number(options.limit)))
+    : 300;
+  const autoSafe = options.autoSafe !== false;
+  const minAutoScore = Number.isFinite(Number(options.minAutoScore))
+    ? Number(options.minAutoScore)
+    : 0.65;
+  const compactGraveyard = Boolean(options.compactGraveyard);
+  const graveyardDays = Number.isFinite(Number(options.graveyardDays))
+    ? Math.max(0, Number(options.graveyardDays))
+    : 14;
+  const strict = options.strict !== false;
+  const full = Boolean(options.full);
+  const days = Number.isFinite(Number(options.days)) ? Number(options.days) : 14;
+
+  const applyPatchesFn = deps.applyPatchesFn || applySystemAndRamPatches;
+  const dedupFn = deps.dedupFn || executeDeduplication;
+  const beautifyFn = deps.beautifyFn || runBeautify;
+  const queryGraphFn = deps.queryGraphFn || ((s) => queryGraph(s, 500, { baseUrl, fetchImpl }));
+  const verifyFn = deps.verifyFn || runVerifyJson;
+  const reclaimFn = deps.reclaimFn || reclaimDeadRetrievalAndOrphanKeys;
+  const compactGraveyardFn = deps.compactGraveyardFn || compactGraveyardFile;
+  const autoSafeScanFn = deps.autoSafeScanFn || findSemanticDuplicateCandidates;
+  const mergePlanFn = deps.mergePlanFn || applySemanticMergePlan;
+  const budgetSimFn = deps.budgetSimFn || runBudgetSimulation;
+  const compactEdgesFn = deps.compactEdgesFn || compactRedundantEdges;
+  const rebuildFn = deps.rebuildFn || rebuildSnapshot;
+
+  const ownsEngine = !deps.engine;
+  const engine = deps.engine || (await createGraphKvEngine("graph-linker-maintain"));
+
+  try {
+    if (dryRun) {
+      const [verifyBefore, budgetBefore, reclaimPreview] = await Promise.all([
+        verifyFn(
+          { engine, secret, baseUrl, fetchImpl, maintenanceLockPath: lockPath },
+          { strict, days }
+        ),
+        budgetSimFn(
+          { engine, secret, baseUrl, queryGraph: queryGraphFn, fetch: fetchImpl },
+          { targetMaxReads, limit }
+        ),
+        reclaimFn(engine, { dryRun: true, graveyardPath, scanStateStoreFile: true })
+      ]);
+      const autoSafeScan = autoSafe
+        ? await autoSafeScanFn(
+            { engine },
+            {
+              limit: 250,
+              minScore: minAutoScore,
+              includeCrossType: false,
+              autoSafeOnly: true,
+              compact: true
+            }
+          )
+        : null;
+      const graveyardPreview = compactGraveyard
+        ? compactGraveyardFn({ graveyardPath, days: graveyardDays, dryRun: true })
+        : null;
+
+      return {
+        status: "dry_run",
+        version: VERSION,
+        dryRun: true,
+        strict,
+        targetMaxReads,
+        verifyBefore,
+        budgetBefore: {
+          estimatedReads: budgetBefore.estimatedReads,
+          maxReads: budgetBefore.maxReads,
+          wouldTruncate: budgetBefore.wouldTruncate,
+          headroomReads: budgetBefore.headroomReads,
+          candidateCount: budgetBefore.candidateCount ?? budgetBefore.candidates?.length ?? 0
+        },
+        autoSafeCandidateCount: autoSafeScan?.autoSafePlan?.length ?? 0,
+        reclaimPreview,
+        ...(graveyardPreview ? { graveyardPreview } : {})
+      };
+    }
+
+    applyPatchesFn({ tuneRamEnv: false });
+
+    let acquiredLock = false;
+    let dedup = null;
+    let autoSafeMerges = null;
+    let beautifyPass1 = null;
+    let compaction = null;
+    let beautifySweep = null;
+    let reclaimDead = null;
+    let graveyardCompact = null;
+
+    if (!fs.existsSync(lockPath)) {
+      fs.mkdirSync(path.dirname(lockPath), { recursive: true });
+      fs.writeFileSync(
+        lockPath,
+        JSON.stringify({ lockedAt: new Date().toISOString(), auto: true, op: "maintain" })
+      );
+      acquiredLock = true;
+    }
+
+    try {
+      dedup = await dedupFn(engine);
+
+      if (autoSafe) {
+        const autoSafeScan = await autoSafeScanFn(
+          { engine },
+          {
+            limit: 250,
+            minScore: minAutoScore,
+            includeCrossType: false,
+            autoSafeOnly: true,
+            compact: true
+          }
+        );
+        if ((autoSafeScan?.autoSafePlan?.length || 0) > 0) {
+          autoSafeMerges = await mergePlanFn(
+            {
+              engine,
+              secret,
+              baseUrl,
+              graveyardPath,
+              rebuildSnapshot: rebuildFn
+            },
+            autoSafeScan.autoSafePlan,
+            { graveyardPath }
+          );
+        }
+      }
+
+      const preBeautify = await queryGraphFn(secret);
+      if ((preBeautify.unlinked?.length || 0) > 0) {
+        beautifyPass1 = await beautifyFn(secret, { quiet: true, skipLock: true });
+      }
+
+      const budgetMid = await budgetSimFn(
+        { engine, secret, baseUrl, queryGraph: queryGraphFn, fetch: fetchImpl },
+        { targetMaxReads, limit }
+      );
+      if (budgetMid.wouldTruncate || budgetMid.estimatedReads > targetMaxReads) {
+        compaction = await compactEdgesFn(
+          {
+            engine,
+            secret,
+            baseUrl,
+            graveyardPath,
+            queryGraph: queryGraphFn,
+            rebuildSnapshot: rebuildFn
+          },
+          {
+            dryRun: false,
+            targetMaxReads,
+            limit,
+            compact: true,
+            graveyardPath
+          }
+        );
+        if ((compaction?.compactedCount || 0) > 0) {
+          const postCompact = await queryGraphFn(secret);
+          if ((postCompact.unlinked?.length || 0) > 0) {
+            beautifySweep = await beautifyFn(secret, { quiet: true, skipLock: true });
+          }
+        }
+      }
+
+      reclaimDead = await reclaimFn(engine, {
+        dryRun: false,
+        graveyardPath,
+        scanStateStoreFile: true
+      });
+
+      if (compactGraveyard) {
+        graveyardCompact = compactGraveyardFn({
+          graveyardPath,
+          days: graveyardDays,
+          dryRun: false
+        });
+      }
+    } finally {
+      if (acquiredLock && fs.existsSync(lockPath)) {
+        try {
+          fs.unlinkSync(lockPath);
+        } catch {}
+      }
+    }
+
+    const verification = await verifyFn(
+      { engine, secret, baseUrl, fetchImpl, maintenanceLockPath: lockPath },
+      { strict, days }
+    );
+
+    const compactionSummary =
+      !full && compaction && typeof compaction === "object"
+        ? Object.fromEntries(
+            Object.entries(compaction).filter(
+              ([k]) => k !== "compactedEdges" && k !== "hotHubsAfter"
+            )
+          )
+        : compaction;
+
+    return {
+      status: verification?.status === "verified" ? "maintained" : "verification_failed",
+      version: VERSION,
+      dryRun: false,
+      strict,
+      targetMaxReads,
+      lockReleased: !fs.existsSync(lockPath),
+      steps: {
+        dedup,
+        autoSafeMerges,
+        beautifyPass1,
+        compaction: compactionSummary,
+        beautifySweep,
+        reclaimDead,
+        graveyardCompact
+      },
+      verification
+    };
+  } finally {
+    if (ownsEngine && engine?.worker?.shutdown) {
+      await engine.worker.shutdown().catch(() => {});
+    }
+  }
 }
 
 function parseFlagNumber(args, flag, defaultValue) {
@@ -4733,6 +4981,7 @@ const VALUE_FLAGS = new Set([
   "--query-limit",
   "--min-score",
   "--max-hub-groups",
+  "--graveyard-days",
   "--days",
   "--type"
 ]);
@@ -5000,6 +5249,7 @@ async function main() {
   }
 
   const KNOWN_MODES = new Set([
+    "--maintain",
     "--lock",
     "--unlock",
     "--status",
@@ -5037,6 +5287,7 @@ async function main() {
   }
 
   const JSON_CLEAN_MODES = new Set([
+    "--maintain",
     "--verify-json",
     "--status",
     "--audit",
@@ -5119,6 +5370,41 @@ async function main() {
   const secret = getSecret();
 
   try {
+    if (mode === "--maintain") {
+      const dryRun = args.includes("--dry-run");
+      const targetMaxReads = parseFlagNumber(args, "--target-reads", 3750);
+      const limit = parseFlagNumber(args, "--limit", 300);
+      const autoSafe = !args.includes("--no-auto-safe");
+      const compactGraveyard = args.includes("--compact-graveyard");
+      const graveyardDays = parseFlagNumber(args, "--graveyard-days", 14);
+      const strict = !args.includes("--no-strict");
+      const full = args.includes("--full");
+      const days = parseFlagNumber(args, "--days", 14);
+      const minAutoScore = parseFlagNumber(args, "--min-score", 0.65);
+
+      const report = await runMaintainCycle(
+        { secret },
+        {
+          dryRun,
+          targetMaxReads,
+          limit,
+          autoSafe,
+          compactGraveyard,
+          graveyardDays,
+          strict,
+          full,
+          days,
+          minAutoScore
+        }
+      );
+      emitJsonOutput(report, minifyOutput);
+      restoreConsole();
+      if (!dryRun && report.verification?.status === "failed") {
+        process.exit(1);
+      }
+      process.exit(0);
+    }
+
     if (mode === "--verify-json") {
       const strict = args.includes("--strict");
       const days = parseFlagNumber(args, "--days", 14);
@@ -5323,7 +5609,8 @@ async function main() {
 
   if (mode === "--beautify") {
     await runBeautify(secret);
-    return;
+    restoreConsole();
+    process.exit(0);
   }
 
   if (mode === "--dump") {
@@ -5535,6 +5822,7 @@ async function main() {
       const compact = !args.includes("--full");
       const autoSafeOnly = args.includes("--auto-safe");
       const clustersOnly = args.includes("--clusters-only");
+      const includeNoisy = args.includes("--include-noisy");
       const report = await withGraphDeps("graph-linker-suggest-merges", secret, (deps) =>
         findSemanticDuplicateCandidates(deps, {
           limit,
@@ -5542,7 +5830,8 @@ async function main() {
           includeCrossType,
           compact,
           autoSafeOnly,
-          clustersOnly
+          clustersOnly,
+          includeNoisy
         })
       );
       emitJsonOutput({ version: VERSION, ...report }, minifyOutput);
@@ -5551,16 +5840,17 @@ async function main() {
 
     if (mode === "--merge-plan") {
       const autoSafe = args.includes("--auto-safe");
+      const force = args.includes("--force");
       const payloadArg = findPositionalPayloadArg(args);
       if (!payloadArg && !autoSafe) {
         throw new Error(
-          "Usage: graph-linker.mjs --merge-plan '<json_or_file>' [--auto-safe] [--dry-run]"
+          "Usage: graph-linker.mjs --merge-plan '<json_or_file>' [--auto-safe] [--force] [--dry-run]"
         );
       }
       const explicitPlan = payloadArg
         ? parseJsonOrFileArg(
             payloadArg,
-            "Usage: graph-linker.mjs --merge-plan '<json_or_file>' [--auto-safe] [--dry-run]"
+            "Usage: graph-linker.mjs --merge-plan '<json_or_file>' [--auto-safe] [--force] [--dry-run]"
           )
         : [];
       const dryRun = args.includes("--dry-run");
@@ -5585,7 +5875,7 @@ async function main() {
           autoSafeCandidateCount = autoItems.length;
           items = [...items, ...autoItems];
         }
-        const mergeRes = await applySemanticMergePlan(deps, items, { dryRun });
+        const mergeRes = await applySemanticMergePlan(deps, items, { dryRun, force });
         return autoSafe ? { ...mergeRes, autoSafeCandidateCount } : mergeRes;
       });
       emitJsonOutput({ version: VERSION, ...report }, minifyOutput);
@@ -5608,11 +5898,12 @@ async function main() {
       const payloadArg = findPositionalPayloadArg(args);
       const triples = parseJsonOrFileArg(
         payloadArg,
-        "Usage: graph-linker.mjs --apply-temporal '<json_or_file>' [--dry-run]"
+        "Usage: graph-linker.mjs --apply-temporal '<json_or_file>' [--allow-new-nodes] [--dry-run]"
       );
       const dryRun = args.includes("--dry-run");
+      const allowCreateNodes = args.includes("--allow-new-nodes");
       const report = await withGraphDeps("graph-linker-apply-temporal", secret, (deps) =>
-        applyTemporalLinks(deps, triples, { dryRun })
+        applyTemporalLinks(deps, triples, { dryRun, allowCreateNodes })
       );
       emitJsonOutput({ version: VERSION, ...report }, minifyOutput);
       return;
@@ -5623,6 +5914,8 @@ async function main() {
       const linksArg = parseFlagString(args, "--links");
       const positionalArg = findPositionalPayloadArg(args);
       const autoSafeMerges = args.includes("--auto-safe");
+      const force = args.includes("--force");
+      const allowCreateNodes = args.includes("--allow-new-nodes");
       const dryRun = args.includes("--dry-run");
       const strict = args.includes("--strict");
       const compact = !args.includes("--full");
@@ -5666,6 +5959,8 @@ async function main() {
           mergePlan,
           links,
           autoSafeMerges: bundleAutoSafe,
+          force,
+          allowCreateNodes,
           dryRun,
           targetMaxReads,
           limit,
@@ -5783,6 +6078,7 @@ export {
   parseJsonOrFileArg,
   evaluateVerifyInvariants,
   runVerifyJson,
+  runMaintainCycle,
   main
 };
 

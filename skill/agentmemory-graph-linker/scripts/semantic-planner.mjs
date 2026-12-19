@@ -22,7 +22,7 @@ import {
   triggerSnapshotRebuild as compactorRebuildSnapshot
 } from "./edge-compactor.mjs";
 
-export const PLANNER_VERSION = "4.5";
+export const PLANNER_VERSION = "4.5.2";
 
 const HOME = os.homedir();
 const DEFAULT_AGENTMEMORY_DIR =
@@ -299,9 +299,54 @@ function stripHomePrefix(normName) {
     .replace(/^~\//, "");
 }
 
+function classifyPathRoot(normName) {
+  const collapsed = String(normName || "").trim().replace(/\/+/g, "/").replace(/\/+$/, "") || "/";
+  if (/^~(?:\/|$)/.test(collapsed) || /^\/(?:Users|home)\/[^/]+(?:\/|$)/i.test(collapsed)) {
+    return {
+      kind: "home",
+      rel: stripHomePrefix(collapsed).replace(/^\/+/, "").toLowerCase(),
+      normalized: collapsed.toLowerCase()
+    };
+  }
+  if (collapsed.startsWith("/")) {
+    return {
+      kind: "system",
+      rel: collapsed.replace(/^\/+/, "").toLowerCase(),
+      normalized: collapsed.toLowerCase()
+    };
+  }
+  return {
+    kind: "relative",
+    rel: collapsed.toLowerCase(),
+    normalized: collapsed.toLowerCase()
+  };
+}
+
+function hasConflictingPathRoots(prepA, prepB) {
+  if (!prepA?.pathLike || !prepB?.pathLike) return false;
+  const ra = classifyPathRoot(prepA.norm);
+  const rb = classifyPathRoot(prepB.norm);
+  if ((ra.kind === "home" && rb.kind === "system") || (ra.kind === "system" && rb.kind === "home")) {
+    return true;
+  }
+  if (ra.kind === "system" && rb.kind === "system" && ra.normalized !== rb.normalized) {
+    return true;
+  }
+  if (ra.kind === "home" && rb.kind === "home" && ra.rel !== rb.rel) {
+    return true;
+  }
+  return false;
+}
+
+function extractFileBasename(normName) {
+  const segments = String(normName || "").split("/").filter(Boolean);
+  return segments.length
+    ? segments[segments.length - 1].toLowerCase()
+    : String(normName || "").toLowerCase();
+}
+
 function extractFileStem(normName) {
-  const segments = normName.split("/").filter(Boolean);
-  const base = segments.length ? segments[segments.length - 1] : normName;
+  const base = extractFileBasename(normName);
   return base.replace(/\.[a-z0-9]{1,8}$/i, "");
 }
 
@@ -452,11 +497,15 @@ function prepareNodeLexical(node) {
     Array.isArray(node?.sourceObservationIds) ? node.sourceObservationIds : []
   );
 
+  let basename = "";
+  let basenameCompact = "";
   let stem = "";
   let stemTokens = [];
   let stemSet = null;
   let stemCompact = "";
   if (pathLike) {
+    basename = extractFileBasename(norm);
+    basenameCompact = basename.replace(/[^a-z0-9à-ỹ]+/g, "");
     stem = extractFileStem(norm);
     if (stem) {
       stemTokens = splitTokens(stem, true);
@@ -471,6 +520,8 @@ function prepareNodeLexical(node) {
     norm,
     pathLike,
     base,
+    basename,
+    basenameCompact,
     camelTokens,
     rawTokens,
     camelSet,
@@ -486,25 +537,12 @@ function prepareNodeLexical(node) {
 
 function hasDisjointFileBasenames(prepA, prepB) {
   if (!prepA.pathLike || !prepB.pathLike) return false;
-  if (!prepA.stem || !prepB.stem) return false;
-  if (prepA.stem.toLowerCase() === prepB.stem.toLowerCase()) return false;
-  const stemOverlap = setJaccard(prepA.stemSet, prepB.stemSet).intersection.length;
-  if (stemOverlap > 0) return false;
-  const minLen = Math.min(prepA.stemCompact.length, prepB.stemCompact.length);
-  if (
-    minLen >= 3 &&
-    (prepA.stemCompact.includes(prepB.stemCompact) ||
-      prepB.stemCompact.includes(prepA.stemCompact))
-  ) {
+  if (!prepA.basename || !prepB.basename) return false;
+  if (prepA.basename === prepB.basename) return false;
+  if (prepA.basenameCompact && prepA.basenameCompact === prepB.basenameCompact) {
     return false;
   }
-  const stemAbbrev = computeAcronymAndAbbrev(
-    prepA.stemTokens,
-    prepB.stemTokens,
-    prepA.stemCompact,
-    prepB.stemCompact
-  );
-  return stemAbbrev < 0.5;
+  return true;
 }
 
 function scorePreparedPair(prepA, prepB, neighborsById = new Map()) {
@@ -701,7 +739,7 @@ function summarizeCandidateNode(node, degreeMap, compact = true) {
 }
 
 function extractNumericTokens(str) {
-  const matches = String(str || "").match(/\b\d+(?:\.\d+)*\b/g);
+  const matches = String(str || "").match(/\d+(?:\.\d+)*/g);
   return matches ? matches.join("|") : "";
 }
 
@@ -748,6 +786,9 @@ export function classifyAutoSafeMerge(nodeA, nodeB, prepA, prepB, sim) {
   if (hasDisjointFileBasenames(prepA, prepB)) {
     return { autoSafe: false, autoReason: null };
   }
+  if (hasConflictingPathRoots(prepA, prepB)) {
+    return { autoSafe: false, autoReason: null };
+  }
   if (nodeA.type === "file" && prepA.compact !== prepB.compact) {
     const sameStem = prepA.stem && prepA.stem.toLowerCase() === prepB.stem.toLowerCase();
     const hasSupport = (sim.sharedObs?.length || 0) > 0 || (sim.sharedNeighbors?.length || 0) > 0;
@@ -764,7 +805,9 @@ export function classifyAutoSafeMerge(nodeA, nodeB, prepA, prepB, sim) {
   }
   const hasCorroboration =
     (sim.sharedObs?.length || 0) > 0 || (sim.sharedNeighbors?.length || 0) > 0;
+  const PLURAL_EXCLUDED_TYPES = new Set(["function", "file", "library"]);
   if (
+    !PLURAL_EXCLUDED_TYPES.has(nodeA.type) &&
     isSingularPluralMatch(prepA.rawTokens, prepB.rawTokens) &&
     (prepA.rawTokens.length >= 2 || hasCorroboration) &&
     sim.score >= 0.55
@@ -933,6 +976,7 @@ export async function findSemanticDuplicateCandidates(deps, options = {}) {
   const compact = options.compact !== false;
   const autoSafeOnly = Boolean(options.autoSafeOnly);
   const clustersOnly = Boolean(options.clustersOnly);
+  const includeNoisy = Boolean(options.includeNoisy);
 
   const [nodesRaw, edgesRaw] = await Promise.all([
     engine.kvList("mem:graph:nodes"),
@@ -1043,7 +1087,13 @@ export async function findSemanticDuplicateCandidates(deps, options = {}) {
         const prepA = prepared[lo];
         const prepB = prepared[hi];
         if (!prepA || !prepB) continue;
-        if (minScore > 0.35 && hasDisjointFileBasenames(prepA, prepB)) continue;
+        if (!includeNoisy) {
+          if (hasDisjointFileBasenames(prepA, prepB)) continue;
+          if (hasConflictingPathRoots(prepA, prepB)) continue;
+          if (extractNumericTokens(prepA.base) !== extractNumericTokens(prepB.base)) continue;
+        } else if (minScore > 0.35 && hasDisjointFileBasenames(prepA, prepB)) {
+          continue;
+        }
 
         const sim = scorePreparedPair(prepA, prepB, neighborsById);
         if (sim.score < minScore) continue;
@@ -1118,6 +1168,7 @@ export async function findSemanticDuplicateCandidates(deps, options = {}) {
     version: PLANNER_VERSION,
     compact,
     autoSafeOnly,
+    filteredNoisy: !includeNoisy,
     totalNodesScanned: liveNodes.length,
     totalEdgesScanned: liveEdges.length,
     minScore,
@@ -1284,6 +1335,27 @@ function buildMergedKeepMetadata(keepNode, mergeNode, canonicalNameOverride) {
 }
 
 /**
+ * Rejects dangerous semantic merges (disjoint file basenames or mismatched numeric versions)
+ * unless explicitly overridden with force: true.
+ */
+export function evaluateMergeSafetyGuard(keepNode, mergeNode, options = {}) {
+  if (options.force) return { allowed: true, reason: null };
+  const prepA = prepareNodeLexical(keepNode);
+  const prepB = prepareNodeLexical(mergeNode);
+  if (!prepA || !prepB) return { allowed: true, reason: null };
+  if (hasDisjointFileBasenames(prepA, prepB)) {
+    return { allowed: false, reason: "disjoint_file_basenames_blocked" };
+  }
+  if (hasConflictingPathRoots(prepA, prepB)) {
+    return { allowed: false, reason: "conflicting_path_roots_blocked" };
+  }
+  if (extractNumericTokens(prepA.base) !== extractNumericTokens(prepB.base)) {
+    return { allowed: false, reason: "numeric_version_mismatch_blocked" };
+  }
+  return { allowed: true, reason: null };
+}
+
+/**
  * Executes an approved merge list ([{ keep, merge, canonicalName?, dryRun? }])
  * safely across all 5 KV layers with alias<=10 & sourceObservationIds<=24 caps,
  * Cold Graveyard archiving (reason: "semantic_merged"), and non-duplicate edge repointing.
@@ -1310,7 +1382,8 @@ export async function applySemanticMergePlan(deps, planItems, options = {}) {
         keep: item.keep,
         merge: m,
         canonicalName: item.canonicalName,
-        dryRun: item.dryRun
+        dryRun: item.dryRun,
+        force: Boolean(item.force)
       });
     }
   }
@@ -1398,6 +1471,22 @@ export async function applySemanticMergePlan(deps, planItems, options = {}) {
         reason: "same_node",
         keepId: keepNode.id,
         mergeId: mergeNode.id
+      });
+      continue;
+    }
+
+    const guard = evaluateMergeSafetyGuard(keepNode, mergeNode, {
+      force: Boolean(options.force || item.force)
+    });
+    if (!guard.allowed) {
+      skippedCount += 1;
+      results.push({
+        status: "skipped",
+        reason: guard.reason,
+        keepId: keepNode.id,
+        keepName: keepNode.name,
+        mergeId: mergeNode.id,
+        mergeName: mergeNode.name
       });
       continue;
     }
@@ -2401,6 +2490,7 @@ function normalizeCollapsedDirectType(relType) {
 export async function applyTemporalLinks(deps, triples, options = {}) {
   const engine = deps?.engine || null;
   const globalDryRun = Boolean(options.dryRun);
+  const allowCreateNodes = Boolean(options.allowCreateNodes ?? options.existingOnly === false);
 
   const rawList = Array.isArray(triples)
     ? triples
@@ -2466,6 +2556,16 @@ export async function applyTemporalLinks(deps, triples, options = {}) {
     if (!src.name || !tgt.name) {
       rejected.push({ index: idx, item, reason: "empty_endpoint_name" });
       continue;
+    }
+    if (engine && !allowCreateNodes) {
+      if (!src.existing) {
+        rejected.push({ index: idx, item, reason: `unknown_source_endpoint:${rawSource}` });
+        continue;
+      }
+      if (!tgt.existing) {
+        rejected.push({ index: idx, item, reason: `unknown_target_endpoint:${rawTarget}` });
+        continue;
+      }
     }
     if (
       isTransientScratchNode({ name: src.name }) ||
@@ -2954,6 +3054,7 @@ export async function runApplyAndCompactCycle(deps, options = {}) {
     mergeResult = await applySemanticMergePlan(deps, combinedMerges, {
       dryRun,
       skipSnapshot: true,
+      force: Boolean(options.force),
       graveyardPath: options.graveyardPath
     });
   }
@@ -2969,7 +3070,8 @@ export async function runApplyAndCompactCycle(deps, options = {}) {
   if (links.length > 0) {
     linkResult = await applyTemporalLinks(deps, links, {
       dryRun,
-      skipSnapshot: true
+      skipSnapshot: true,
+      allowCreateNodes: Boolean(options.allowCreateNodes)
     });
   }
 

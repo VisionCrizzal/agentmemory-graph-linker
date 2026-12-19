@@ -1,4 +1,4 @@
-# AgentMemory Knowledge Graph Linker Reference (v4.5)
+# AgentMemory Knowledge Graph Linker Reference (v4.5.2)
 
 ## 1. The `maxReads: 4096` KV Budget Architecture
 
@@ -82,12 +82,13 @@ In AgentMemory, every node and edge lives across **5 synchronized KV layers** in
 
 `skill/agentmemory-graph-linker/scripts/semantic-planner.mjs` supplies the Neuro-Symbolic bridge for **Gemini 4 Hydrogen**:
 
-### Structural Synonym Scoring (`--suggest-merges`)
-- `scoreSynonymPair(nodeA, nodeB, neighborsById)` computes structural + lexical similarity using NFKC + Unicode dash normalization, normalized token Jaccard, containment/abbreviation match, shared neighbor Jaccard, and shared `sourceObservationIds` Jaccard (capping disjoint file basenames at `<= 0.35`).
-- `findSemanticDuplicateCandidates(deps, { limit: 50, minScore: 0.45, includeCrossType: true })` skips exact duplicates and surfaces top synonym/alias pairs (`nodeA`, `nodeB`, `score`, `reasons`, `sharedNeighbors`, `sharedObs`, `suggestedWinner`, `suggestedAliases`) for LLM review.
+### Structural Synonym Scoring & Safety Guardrails (`--suggest-merges`, `--merge-plan`)
+- `scoreSynonymPair(nodeA, nodeB, neighborsById)` computes structural + lexical similarity using NFKC + Unicode dash normalization, normalized token Jaccard, containment/abbreviation match, shared neighbor Jaccard, and shared `sourceObservationIds` Jaccard (`extractFileBasename` + `hasDisjointFileBasenames` compare normalized basenames and `extractNumericTokens` captures attached versions like `v0.9.36` vs `v0.9.37` / `Python2` vs `Python3`).
+- `findSemanticDuplicateCandidates(deps, { limit: 50, minScore: 0.45, includeCrossType: true, includeNoisy: false })` skips exact duplicates, pre-filters disjoint file basenames & numeric version mismatches by default (`filteredNoisy`, opt out via `--include-noisy`), excludes `function`/`file`/`library` from `plural_singular_safe`, and surfaces top clusters/pairs for review.
+- `evaluateMergeSafetyGuard(keepNode, mergeNode, { force })` rejects `disjoint_file_basenames_blocked`, `conflicting_path_roots_blocked` (home-vs-system paths like `/Users/<user>/Library/Fonts` vs `/Library/Fonts`, distinct system roots, or divergent home paths), and `numeric_version_mismatch_blocked` inside `applySemanticMergePlan` unless `--force` / `{ force: true }` is explicitly supplied.
 
 ### Bounded 5-Layer Alias Merging (`--merge-plan`)
-`applySemanticMergePlan(deps, planItems, options)` executes `[{ keep, merge, canonicalName?, dryRun? }]`:
+`applySemanticMergePlan(deps, planItems, options)` executes `[{ keep, merge, canonicalName?, force?, dryRun? }]`:
 - Resolves IDs, exact/normalized/case-insensitive names, and chained prior-step merges.
 - **Posting-budget bounds**:
   - `node.aliases` is merged and capped at **`MAX_NODE_ALIASES = 10`**.
@@ -96,7 +97,7 @@ In AgentMemory, every node and edge lives across **5 synchronized KV layers** in
 
 ### Contextual Link Batching & Bi-Temporal Edges (`--suggest-links` & `--apply-temporal`)
 - `buildSemanticLinkBatch(deps, { limit: 40, maxObsPerNode: 3, maxExcerptChars: 240, hubLimit: 18 })` collects view `unlinked` and low-degree (`<= 1`) `related_to`-only nodes, pairs them with `mem:obs:*` observation excerpts (via `sourceObservationIds`) and top candidate domain hubs, and lists the 21 canonical `SEMANTIC_RELATIONS` (`uses`, `imports`, `modifies`, `causes`, `fixes`, `depends_on`, `related_to`, `implements`, `configures`, `replaces`, `caused_by`, `optimizes`, `optimizes_for`, `works_at`, `prefers`, `blocked_by`, `rejected`, `avoids`, `located_in`, `succeeded_by`, `supersedes`).
-- `applyTemporalLinks(deps, triples, { dryRun })` validates triples (`{ source, target, type, weight?, tvalid?, tvalidEnd?, supersedes?, replaces?, reasoning?, sentiment?, confidence?, sourceObservationIds? }`):
+- `applyTemporalLinks(deps, triples, { dryRun, allowCreateNodes })` validates triples (`{ source, target, type, weight?, tvalid?, tvalidEnd?, supersedes?, replaces?, reasoning?, sentiment?, confidence?, sourceObservationIds? }`), rejecting missing source/target endpoints by default (`existingOnly: true` -> `unknown_source_endpoint:*` / `unknown_target_endpoint:*`) unless `--allow-new-nodes` (`allowCreateNodes: true`) is passed:
   1. Creates/updates links through `applyDirectXmlLinks(secret, [], rels, { preserveRelationType: true })` so non-collapsed relation types are preserved.
   2. Persists bi-temporal metadata (`tvalid`, `tvalidEnd`, `version`, `isLatest: true`) directly across `mem:graph:edges`, `mem:graph:edge-key`, and `applyRetrievalRecord(..., "edge", ...)`.
   3. When `supersedes` / `replaces` matches an older edge (by edge ID or node/type target), marks the superseded edge `isLatest: false` with `tvalidEnd` and `supersededBy` across `mem:graph:edges`, `mem:graph:edge-history`, `mem:graph:edge-key` (removing stale lookup key), and `applyRetrievalRecord(..., "edge" | "history")`, while incrementing `version` on the active edge.
@@ -132,22 +133,22 @@ In AgentMemory, every node and edge lives across **5 synchronized KV layers** in
 
 ### Verification Gate (`--verify-json [--strict]`)
 `runVerifyJson` & `evaluateVerifyInvariants` run a non-destructive read-only sweep combining `POST /agentmemory/graph/query` (`limit: 500`), `GET /agentmemory/graph/index`, `GET /agentmemory/graph/stats`, `performGraphAudit`, `estimateSubgraphReadCost`, and `maintenance.lock` status:
-- Returns `{ status: "verified" | "failed", version: "4.5", strict, invariants: { unlinkedCount, globalDeg0Count, incompleteRecords, auditReducible, truncated, pageTruncated, budgetExhausted, estimatedReads, maxReads, headroomReads, maintenanceLockActive, coverage, indexState, indexReady, indexSchema, singleScopeBytes, viewNodes, viewEdges, totalStoreNodes, totalStoreEdges, ... }, checks: { viewLinked, globalConnected, indexComplete, auditClean, untruncated, budgetWithinLimit, strictBudgetOk, indexReady, maintenanceUnlocked } }`.
+- Returns `{ status: "verified" | "failed", version: "4.5.2", strict, invariants: { unlinkedCount, globalDeg0Count, incompleteRecords, auditReducible, truncated, pageTruncated, budgetExhausted, estimatedReads, maxReads, headroomReads, maintenanceLockActive, coverage, indexState, indexReady, indexSchema, singleScopeBytes, viewNodes, viewEdges, totalStoreNodes, totalStoreEdges, ... }, checks: { viewLinked, globalConnected, indexComplete, auditClean, untruncated, budgetWithinLimit, strictBudgetOk, indexReady, maintenanceUnlocked } }`.
 - Exits `0` iff `unlinkedCount === 0 && globalDeg0Count === 0 && incompleteRecords === 0 && auditReducible === 0 && (!strict || !budgetExhausted)`; otherwise exits `1`.
 - Note on `@agentmemory/agentmemory` pagination vs. read budget: `POST /agentmemory/graph/query { limit: 500 }` sets `truncated: true` whenever `totalStoreNodes > 500` (non-null cursor) OR `reader.exhausted` exceeds `maxReads: 4096`. v4.3 computes `budgetExhausted` directly via `estimateSubgraphReadCost(viewNodes, allEdges)` (`estimatedReads > 4096`), keeping `pageTruncated` informational so healthy stores with `> 500` nodes pass `--verify-json --strict` whenever `estimatedReads <= 4096`.
 
 ---
 
-## 7. Real `iii-engine` RAM, `0.9.33`/`0.9.34`/`0.9.35` Compatibility & Extraction Optimization (`--optimize-ram`, `--reclaim-dead`, `--heal`)
+## 7. Real `iii-engine` RAM, `0.9.33`–`0.9.37` Compatibility & Extraction Optimization (`--optimize-ram`, `--reclaim-dead`, `--heal`)
 
-Why AgentMemory grows in RAM/disk and drops frames on `@agentmemory/agentmemory@0.9.33`–`0.9.35` (`iii 0.25.1`):
+Why AgentMemory grows in RAM/disk and drops frames on `@agentmemory/agentmemory@0.9.33`–`0.9.37` (`iii 0.25.1`):
 - `state_store.db` is loaded completely into `state-0.22.22` worker RAM (~4x JSON-to-Rust expansion). Deleting nodes/edges historically overwrote `record:*` with tombstones and retained empty posting roots.
 - `worker-compose.yaml` sets `AGENTMEMORY_DATA_DIR=~/Library/Application Support/agentmemory`, while `graph-linker` / `smart-router` write `~/.agentmemory/maintenance.lock`.
 - `state::list_keys` on unsharded schema 2 `mem:graph:retrieval-data` exceeds the 64 MiB (`67108864` byte) `iii` WebSocket limit (`0.9.34` schema 3 shards retrieval data across 64 scopes; `0.9.35` schema 5 further compacts digests, inline postings, and derived record postings).
 
 `node graph-linker.mjs --optimize-ram` / `--heal` / `--reclaim-dead`:
 1. Tunes `~/.agentmemory/.env` with **`MAX_OBS_PER_SESSION=0`** (unlimited observations per session, preventing dead-letter drops) and `AGENTMEMORY_CAPTURE_OUTPUT_MAX=3500`.
-2. Patches `dist/*.mjs` across all 10 `0.9.33`/`0.9.34`/`0.9.35` anchors via `applyDistContentPatches`:
+2. Patches `dist/*.mjs` across all 10 `0.9.33`–`0.9.37` anchors via `applyDistContentPatches`:
    - `maxReads: 4096` (`8MB`), `parseAttrs` XML decoding, AND `parseTemporalGraphXml` XML attribute/property decoding.
    - **`MAX_HEURISTIC_EDGES_PER_OBS = 4`** (reduced from `12`) and **`mem::graph-extract` `obsIds.slice(-32)`** audit target cap.
    - **Dual-path `maintenance.lock` guards** checking both `AGENTMEMORY_DATA_DIR/maintenance.lock` and `~/.agentmemory/maintenance.lock` in `mem::graph-extract` and `event::session::stopped` (`graph_wm:<sessionId>`).
@@ -174,6 +175,14 @@ Additional v4.4 router hardening:
 ---
 
 ## 9. Changelog
+
+### v4.5.2 (2026-12-19) — Helium-Proof Closed-Loop `--maintain` & Symbolic Safety Guardrails (`0.9.35`–`0.9.37`)
+- **Closed-Loop `--maintain` Pipeline (`runMaintainCycle` in `graph-linker.mjs`)**: Added a single-command maintenance workflow (supports `--dry-run`, `--target-reads N` defaulting to `3750`, `--compact-graveyard`, `--graveyard-days N`, `--no-auto-safe`, `--no-strict`, `--full`) that runs `applySystemAndRamPatches` -> temporary lock -> `dedup` -> `autoSafe` merges -> `runBeautify` (`skipLock: true`) -> conditional `compactRedundantEdges` + automatic post-compaction boundary `beautifySweep` -> `reclaimDeadRetrievalAndOrphanKeys` -> optional `compactGraveyardFile` -> guaranteed `finally` lock release -> `runVerifyJson --strict`. Keeps compaction JSON compact by default (omitting `compactedEdges` and `hotHubsAfter` unless `--full` is passed).
+- **Hard Semantic Safety Guardrails (`semantic-planner.mjs`)**:
+  - Exported `evaluateMergeSafetyGuard` and enforced it inside `applySemanticMergePlan` (`disjoint_file_basenames_blocked`, `conflicting_path_roots_blocked`, `numeric_version_mismatch_blocked` unless `--force`), backed by `extractFileBasename` + `hasDisjointFileBasenames`, `classifyPathRoot` + `hasConflictingPathRoots`, and attached version regex `extractNumericTokens`.
+  - Pre-filtered disjoint file basenames, conflicting path roots, and numeric mismatches in `findSemanticDuplicateCandidates` by default (`includeNoisy: false`, override with `--include-noisy`) and in `classifyAutoSafeMerge`, plus excluded `function`, `file`, and `library` nodes from `plural_singular_safe` (protecting e.g. `plistlib.load` vs `plistlib.loads`).
+  - Made `applyTemporalLinks` default to `existingOnly: true` (rejecting unknown endpoints unless `--allow-new-nodes` / `{ allowCreateNodes: true }` is passed).
+- **2-Rail Helium-Proof Workflow (`SKILL.md`) & Verified Compatibility**: Streamlined `SKILL.md` for Gemini Helium alongside Hydrogen, confirmed `@agentmemory/agentmemory@0.9.35`–`0.9.37` compatibility, and bumped `VERSION` / `PLANNER_VERSION` to `"4.5.2"` (46/46 unit tests passing).
 
 ### v4.5 (2026-12-07) — `@agentmemory/agentmemory@0.9.35` Compact 64-Shard Schema 5 & Schema 2/3/4 Compatibility
 - **Compact `schema: 5` & `schema: 4` Retrieval Index Engine**: Implemented `22`-char `base64url` hashing, `SHORT_DIGEST_ALPHABET` modulo-64 sharding in `retrievalDataScope(control, key)`, `10`-char `keyPrefix` (`:rn:`/`:re:`/`:rh:`/`:o:`/`:e:`), inline posting arrays (`INLINE_POSTING_IDS = 32`, `INLINE_POSTING_BYTES = 4096`) with doubly-linked list overflow, empty root cleanup at `count === 0`, and derived postings (`postingsOf`, `storedRecord`, `storedPostings`) that omit redundant `.postings` arrays from `schema: 5` records — while keeping 100% backward compatibility with `schema: 2` and `schema: 3`.
