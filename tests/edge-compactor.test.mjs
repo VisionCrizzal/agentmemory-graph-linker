@@ -9,7 +9,9 @@ import {
   MIN_SAFE_DEGREE,
   estimateSubgraphReadCost,
   runBudgetSimulation,
-  compactRedundantEdges
+  compactRedundantEdges,
+  clearSnapshotStaleControl,
+  triggerSnapshotRebuild
 } from "../skill/agentmemory-graph-linker/scripts/edge-compactor.mjs";
 
 function createMockEngine({ nodes = [], edges = [], control = { nodes: nodes.length, edges: edges.length } } = {}) {
@@ -329,4 +331,88 @@ test("v4.3 global compaction (--global) compacts redundant edges outside pageNod
   } finally {
     fs.rmSync(tmpDir, { recursive: true, force: true });
   }
+});
+
+test("v4.5.4 runBudgetSimulation passes overview: false, avoids snapshot top-hub budget distortion, and clears snapshotStale on rebuild", async () => {
+  const nodes = [
+    { id: "old_hub", name: "OldSuperHub", type: "project", createdAt: "2026-10-01T00:00:00Z" },
+    { id: "old_a", name: "OldA", type: "concept", createdAt: "2026-10-01T00:00:00Z" },
+    { id: "old_b", name: "OldB", type: "concept", createdAt: "2026-10-01T00:00:00Z" },
+    { id: "new_leaf", name: "NewLeaf", type: "concept", createdAt: "2026-12-21T00:00:00Z" }
+  ];
+  const edges = [
+    { id: "e1", sourceNodeId: "old_hub", targetNodeId: "old_a", type: "related_to", weight: 0.4 },
+    { id: "e2", sourceNodeId: "old_hub", targetNodeId: "old_b", type: "related_to", weight: 0.4 },
+    { id: "e3", sourceNodeId: "old_a", targetNodeId: "old_b", type: "uses", weight: 0.9 },
+    { id: "e4", sourceNodeId: "new_leaf", targetNodeId: "old_a", type: "uses", weight: 0.9 }
+  ];
+  const engine = createMockEngine({
+    nodes,
+    edges,
+    control: { status: "ready", revision: 7, snapshotStale: true, nodes: nodes.length, edges: edges.length }
+  });
+
+  // 1. Verify queryGraph receives { overview: false }
+  let seenOpts = null;
+  const simInventory = await runBudgetSimulation(
+    {
+      engine,
+      secret: "s",
+      queryGraph: async (_s, _lim, opts) => {
+        seenOpts = opts;
+        return {
+          data: { fromSnapshot: false, truncated: false, totalNodes: 4, totalEdges: 4 },
+          nodes: [nodes[3]],
+          edges: []
+        };
+      }
+    },
+    { queryLimit: 1, targetMaxReads: 3750 }
+  );
+  assert.deepEqual(seenOpts, { overview: false });
+  assert.equal(simInventory.fromSnapshot, false);
+  assert.equal(simInventory.pageNodesCount, 1);
+  assert.equal(simInventory.hotHubs[0]?.id, "new_leaf");
+
+  // 2. Defensive guard: if a wrapper ignores overview:false and still returns fromSnapshot:true,
+  // fallback to LIFO inventory page rather than treating snapshot super-hubs as GraphIndexReader pageNodes
+  const simFallback = await runBudgetSimulation(
+    {
+      engine,
+      secret: "s",
+      queryGraph: async () => ({
+        data: { fromSnapshot: true, truncated: true, totalNodes: 4, totalEdges: 4 },
+        nodes: [nodes[0]], // old_hub from snapshot
+        edges: []
+      })
+    },
+    { queryLimit: 1, targetMaxReads: 3750 }
+  );
+  assert.equal(simFallback.fromSnapshot, true);
+  assert.equal(simFallback.hotHubs[0]?.id, "new_leaf", "must fall back to newest LIFO node, not snapshot hub");
+
+  // 3. clearSnapshotStaleControl + triggerSnapshotRebuild clears snapshotStale & bumps revision
+  let rebuilt = false;
+  const ok = await triggerSnapshotRebuild({
+    engine,
+    secret: "s",
+    rebuildSnapshot: async () => {
+      rebuilt = true;
+    }
+  });
+  assert.equal(ok, true);
+  assert.equal(rebuilt, true);
+  const ctrlAfter = await engine.kvGet("mem:graph:retrieval-control", "current");
+  assert.equal("snapshotStale" in ctrlAfter, false);
+  assert.equal(ctrlAfter.revision, 8);
+
+  // Must not clear when pending or batchPending is active
+  await engine.kvSet("mem:graph:retrieval-control", "current", {
+    status: "ready",
+    revision: 9,
+    snapshotStale: true,
+    batchPending: true
+  });
+  assert.equal(await clearSnapshotStaleControl(engine), false);
+  assert.equal((await engine.kvGet("mem:graph:retrieval-control", "current")).snapshotStale, true);
 });

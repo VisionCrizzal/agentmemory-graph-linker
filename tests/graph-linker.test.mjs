@@ -48,6 +48,7 @@ import {
   evaluateVerifyInvariants,
   runVerifyJson,
   runMaintainCycle,
+  clearSnapshotStaleControl,
   parseFlagString,
   findPositionalPayloadArg,
   installSdkLogGuard
@@ -171,8 +172,8 @@ test("classifyNodeDomain and determineSemanticRelation classify domains and rela
   );
 });
 
-test("evaluateVerifyInvariants and runVerifyJson enforce non-destructive v4.5.3 verification gates", async () => {
-  assert.equal(VERSION, "4.5.3");
+test("evaluateVerifyInvariants and runVerifyJson enforce non-destructive v4.5.4 verification gates", async () => {
+  assert.equal(VERSION, "4.5.4");
   // Backward-compatible fallback when budgetExhausted is omitted
   assert.equal(
     evaluateVerifyInvariants(
@@ -341,7 +342,7 @@ test("evaluateVerifyInvariants and runVerifyJson enforce non-destructive v4.5.3 
     );
 
     assert.equal(report.status, "verified");
-    assert.equal(report.version, "4.5.3");
+    assert.equal(report.version, "4.5.4");
     assert.equal(report.invariants.unlinkedCount, 0);
     assert.equal(report.invariants.trulyIsolatedViewCount, 0);
     assert.equal(report.invariants.viewOnlyUnlinkedCount, 0);
@@ -381,7 +382,7 @@ test("evaluateVerifyInvariants and runVerifyJson enforce non-destructive v4.5.3 
   assert.equal(schema3Report.invariants.singleScopeBytes, 524288);
 });
 
-test("CLI --help prints v4.5.3 usage and unknown flags exit non-zero without touching live DB", async () => {
+test("CLI --help prints v4.5.4 usage and unknown flags exit non-zero without touching live DB", async () => {
   const isolatedDataDir = path.join(os.tmpdir(), `agm-isolated-${process.pid}`);
   const isolatedEnv = {
     ...process.env,
@@ -392,7 +393,7 @@ test("CLI --help prints v4.5.3 usage and unknown flags exit non-zero without tou
   const { stdout } = await execFileAsync(process.execPath, [GRAPH_LINKER_PATH, "--help"], {
     env: isolatedEnv
   });
-  assert.match(stdout, /AgentMemory Graph Linker v4\.5\.3/);
+  assert.match(stdout, /AgentMemory Graph Linker v4\.5\.4/);
   assert.match(stdout, /--maintain/);
   assert.match(stdout, /--force-view-links/);
   assert.match(stdout, /--clean-self-loops/);
@@ -419,7 +420,7 @@ test("CLI --help prints v4.5.3 usage and unknown flags exit non-zero without tou
     (err) => {
       assert.notEqual(err.code, 0);
       assert.match(err.stderr, /Unknown flag: --not-a-valid-flag/);
-      assert.match(err.stderr, /AgentMemory Graph Linker v4\.5\.3/);
+      assert.match(err.stderr, /AgentMemory Graph Linker v4\.5\.4/);
       return true;
     }
   );
@@ -1487,7 +1488,7 @@ test("v4.5.3 runMaintainCycle supports zero-mutation dry-run, closed-loop mainte
       graveyardDays: 1
     });
     assert.equal(dryReport.status, "dry_run");
-    assert.equal(dryReport.version, "4.5.3");
+    assert.equal(dryReport.version, "4.5.4");
     assert.equal(dryReport.dryRun, true);
     assert.equal(dryReport.forceViewLinks, false);
     assert.equal(dryReport.selfLoopsFound, 2);
@@ -1582,7 +1583,7 @@ test("v4.5.3 runMaintainCycle supports zero-mutation dry-run, closed-loop mainte
       targetMaxReads: 3750
     });
     assert.equal(liveReport.status, "maintained");
-    assert.equal(liveReport.version, "4.5.3");
+    assert.equal(liveReport.version, "4.5.4");
     assert.equal(liveReport.forceViewLinks, false);
     assert.equal(liveReport.lockReleased, true);
     assert.equal(liveReport.steps.selfLoops.status, "clean");
@@ -1833,7 +1834,7 @@ test("v4.5.3 pickAnchorForIsolatedNode and runBeautify skip viewOnlyUnlinked by 
     },
     rebuildSnapshotFn: async () => { rebuildCalls += 1; }
   });
-  assert.equal(noOpReport.version, "4.5.3");
+  assert.equal(noOpReport.version, "4.5.4");
   assert.equal(noOpReport.forceViewLinks, false);
   assert.equal(noOpReport.trulyIsolatedViewCount, 0);
   assert.equal(noOpReport.viewOnlyUnlinkedCount, 1);
@@ -1891,4 +1892,167 @@ test("v4.5.3 pickAnchorForIsolatedNode and runBeautify skip viewOnlyUnlinked by 
   assert.equal(injectedRels[0].type, "related_to");
   assert.ok(injectedRels[0].weight <= 0.4);
   assert.equal(rebuildCalls, 1);
+});
+
+test("v4.5.4 applyDistContentPatches patches 0.9.39 const budget maxReads, kv reader, and preserves await nameSession", () => {
+  const raw0939 = [
+    "async function backfillPromotedEdges(kv, ids, promoted, edges) {",
+    "\tconst reader = await createGraphIndexReader(kv, {",
+    "\t\tmaxReads: 2048,",
+    "\t\tmaxBytes: 4 * 1024 * 1024",
+    "\t});",
+    "}",
+    "async function queryGraphIndex(state, data) {",
+    "\ttry {",
+    "\t\tconst budget = {",
+    "\t\t\tmaxReads: 2048,",
+    "\t\t\tmaxBytes: 4 * 1024 * 1024",
+    "\t\t};",
+    "\t\tlet reader = await createGraphIndexReader(state, budget);",
+    "\t} catch {}",
+    "}",
+    "\t\ttry {",
+    "\t\t\tconst compressed = (await kv.list(KV.observations(data.sessionId))).filter((o) => o.title);",
+    '\t\t\tif (compressed.length > 0) fireVoid("mem::graph-extract", { observations: compressed });',
+    "\t\t\tawait nameSession(kv, data.sessionId);",
+    "\t\t} catch (err) {"
+  ].join("\n");
+
+  const pass1 = applyDistContentPatches(raw0939);
+  assert.equal(pass1.changed, true);
+  assert.equal(pass1.filePatches.maxReads4096, "re_patched_after_upgrade");
+  assert.equal(pass1.filePatches.sessionStoppedWatermark, "patched_session_stopped_watermark");
+  assert.equal(pass1.content.includes("maxReads: 2048"), false);
+  assert.equal((pass1.content.match(/maxReads: 4096/g) || []).length, 2);
+  assert.equal((pass1.content.match(/8 \* 1024 \* 1024/g) || []).length, 2);
+  assert.ok(pass1.content.includes("await nameSession(kv, data.sessionId);"));
+  assert.ok(pass1.content.includes("if (!existsSync(lockFile) && !existsSync(homeLockFile)) {"));
+
+  const pass2 = applyDistContentPatches(pass1.content);
+  assert.equal(pass2.changed, false);
+  assert.equal(pass2.filePatches.maxReads4096, "already_patched");
+  assert.equal(pass2.filePatches.sessionStoppedWatermark, "already_patched");
+});
+
+test("v4.5.4 runVerifyJson separates fromSnapshot top-500 overview from inventory_page read budget", async () => {
+  // Build a super-hub whose degree alone exceeds 4096 reads if wrongly simulated, plus a clean inventory leaf
+  const nodes = [{ id: "hub", type: "project", name: "SuperHub", sourceObservationIds: ["o1"] }];
+  const edges = [];
+  for (let i = 0; i < 2200; i++) {
+    const id = `n_${i}`;
+    nodes.push({ id, type: "concept", name: `Node_${i}`, sourceObservationIds: ["o1"] });
+    edges.push({ id: `e_${i}`, sourceNodeId: "hub", targetNodeId: id, type: "uses", weight: 0.9, isLatest: true });
+  }
+  const mockEngine = {
+    async kvList(bucket) {
+      if (bucket === "mem:graph:nodes") return nodes;
+      if (bucket === "mem:graph:edges") return edges;
+      return [];
+    },
+    async kvGet(bucket, key) {
+      if (bucket === "mem:graph:retrieval-control" && key === "current") {
+        return { buildId: "b5", schema: 5, status: "ready", snapshotStale: false };
+      }
+      return null;
+    }
+  };
+
+  // Case A: default overview returns fromSnapshot:true (super-hub), overview:false returns inventory page within budget
+  const seenBodies = [];
+  const fetchDual = async (url, init = {}) => {
+    if (url.endsWith("/agentmemory/graph/query")) {
+      const body = JSON.parse(init.body || "{}");
+      seenBodies.push(body);
+      if (body.overview === false) {
+        return {
+          ok: true,
+          async json() {
+            return {
+              fromSnapshot: false,
+              truncated: true,
+              nodes: [nodes[1]],
+              edges: [],
+              totalNodes: nodes.length,
+              totalEdges: edges.length
+            };
+          }
+        };
+      }
+      return {
+        ok: true,
+        async json() {
+          return {
+            fromSnapshot: true,
+            truncated: true,
+            nodes: [nodes[0], nodes[1]],
+            edges: [edges[0]],
+            degrees: { hub: 2200, n_0: 1 },
+            totalNodes: nodes.length,
+            totalEdges: edges.length
+          };
+        }
+      };
+    }
+    if (url.endsWith("/agentmemory/graph/index")) {
+      return { ok: true, async json() { return { ready: true, state: "ready", incompleteRecords: 0 }; } };
+    }
+    return { ok: true, async json() { return { coverage: "complete" }; } };
+  };
+
+  const reportA = await runVerifyJson(
+    {
+      engine: mockEngine,
+      secret: "s",
+      baseUrl: "http://mock.local",
+      fetchImpl: fetchDual,
+      maintenanceLockPath: path.join(os.tmpdir(), "nonexistent-lock-v454.lock")
+    },
+    { strict: true }
+  );
+  assert.equal(reportA.status, "verified");
+  assert.equal(reportA.invariants.fromSnapshot, true);
+  assert.equal(reportA.invariants.snapshotStale, false);
+  assert.equal(reportA.invariants.budgetSource, "inventory_page");
+  assert.equal(reportA.invariants.budgetExhausted, false);
+  assert.ok(reportA.invariants.estimatedReads < 100);
+  assert.equal(seenBodies.some((b) => b.overview === false), true);
+
+  // Case B: fetch always returns fromSnapshot:true — snapshot-served overview must NOT fail strict budget
+  const fetchSnapOnly = async (url) => {
+    if (url.endsWith("/agentmemory/graph/query")) {
+      return {
+        ok: true,
+        async json() {
+          return {
+            fromSnapshot: true,
+            truncated: true,
+            nodes: [nodes[0], nodes[1]],
+            edges: [edges[0]],
+            degrees: { hub: 2200, n_0: 1 },
+            totalNodes: nodes.length,
+            totalEdges: edges.length
+          };
+        }
+      };
+    }
+    if (url.endsWith("/agentmemory/graph/index")) {
+      return { ok: true, async json() { return { ready: true, state: "ready", incompleteRecords: 0 }; } };
+    }
+    return { ok: true, async json() { return { coverage: "complete" }; } };
+  };
+  const reportB = await runVerifyJson(
+    {
+      engine: mockEngine,
+      secret: "s",
+      baseUrl: "http://mock.local",
+      fetchImpl: fetchSnapOnly,
+      maintenanceLockPath: path.join(os.tmpdir(), "nonexistent-lock-v454.lock")
+    },
+    { strict: true }
+  );
+  assert.equal(reportB.status, "verified");
+  assert.equal(reportB.invariants.fromSnapshot, true);
+  assert.equal(reportB.invariants.budgetSource, "snapshot");
+  assert.equal(reportB.invariants.budgetExhausted, false);
+  assert.equal(typeof clearSnapshotStaleControl, "function");
 });

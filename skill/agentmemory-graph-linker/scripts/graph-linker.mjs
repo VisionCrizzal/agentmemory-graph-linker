@@ -1,6 +1,6 @@
 #!/usr/bin/env node
 /**
- * AgentMemory Knowledge Graph Linker, Beautifier, Cleaner, Deduplicator & Healer (v4.5.3)
+ * AgentMemory Knowledge Graph Linker, Beautifier, Cleaner, Deduplicator & Healer (v4.5.4)
  * Hybrid Neuro-Symbolic / Verification-First & Token-Efficient Graph Toolkit for Antigravity
  *
  * Usage:
@@ -44,7 +44,8 @@ import { gzipSync, gunzipSync } from "node:zlib";
 import {
   estimateSubgraphReadCost,
   runBudgetSimulation,
-  compactRedundantEdges
+  compactRedundantEdges,
+  clearSnapshotStaleControl
 } from "./edge-compactor.mjs";
 import {
   findSemanticDuplicateCandidates,
@@ -54,7 +55,7 @@ import {
   runApplyAndCompactCycle
 } from "./semantic-planner.mjs";
 
-const VERSION = "4.5.3";
+const VERSION = "4.5.4";
 
 const USAGE_TEXT = `AgentMemory Graph Linker v${VERSION}
 Usage:
@@ -1905,6 +1906,7 @@ async function executeDeduplication(engine, precomputedAudit = null) {
     function_id: "mem::graph-snapshot-rebuild",
     payload: { force: true }
   });
+  await clearSnapshotStaleControl(engine).catch(() => false);
 
   return {
     mergedGroupsCount: mergeGroups.length,
@@ -2135,6 +2137,7 @@ async function runRename(args) {
         function_id: "mem::graph-snapshot-rebuild",
         payload: { force: true }
       });
+      await clearSnapshotStaleControl(engine).catch(() => false);
 
       console.log(
         JSON.stringify(
@@ -2184,6 +2187,7 @@ async function runRename(args) {
       function_id: "mem::graph-snapshot-rebuild",
       payload: { force: true }
     });
+    await clearSnapshotStaleControl(engine).catch(() => false);
 
     console.log(
       JSON.stringify(
@@ -2333,6 +2337,7 @@ async function deleteNodesAcross5Layers(engine, targetIds, reason = "manual_dele
     function_id: "mem::graph-snapshot-rebuild",
     payload: { force: true }
   });
+  await clearSnapshotStaleControl(engine).catch(() => false);
 
   return {
     deletedNodes: matchedNodes.map((n) => ({ id: n.id, name: n.name, type: n.type })),
@@ -2770,12 +2775,14 @@ async function restoreGraveyardEntries(deps = {}, query = "--list", options = {}
     if (didMutate && !options.skipSnapshot) {
       if (typeof deps?.rebuildSnapshot === "function") {
         await deps.rebuildSnapshot(deps.secret).catch(() => {});
+        await clearSnapshotStaleControl(engine).catch(() => false);
       } else if (typeof engine?.worker?.trigger === "function") {
         await engine.worker.trigger({
           namespace: III_NAMESPACE,
           function_id: "mem::graph-snapshot-rebuild",
           payload: { force: true }
         });
+        await clearSnapshotStaleControl(engine).catch(() => false);
       }
     }
 
@@ -3169,11 +3176,15 @@ function applyDistContentPatches(rawContent) {
   const filePatches = {};
   for (const key of DIST_PATCH_KEYS) filePatches[key] = "pattern_not_found";
 
-  // 1. maxReads: 4096 + maxBytes: 8 MiB
+  // 1. maxReads: 4096 + maxBytes: 8 MiB (0.9.35–0.9.38 inline & 0.9.39+ const budget / kv reader)
   if (content.includes("maxReads: 2048")) {
-    const next = content.replace(
-      /createGraphIndexReader\(state,\s*\{\s*maxReads:\s*2048,\s*maxBytes:\s*4\s*\*\s*1024\s*\*\s*1024\s*\}\)/g,
-      "createGraphIndexReader(state, {\n\t\t\tmaxReads: 4096,\n\t\t\tmaxBytes: 8 * 1024 * 1024\n\t\t})"
+    let next = content.replace(
+      /createGraphIndexReader\((state|kv),\s*\{\s*maxReads:\s*2048,\s*maxBytes:\s*4\s*\*\s*1024\s*\*\s*1024\s*\}\)/g,
+      "createGraphIndexReader($1, {\n\t\t\tmaxReads: 4096,\n\t\t\tmaxBytes: 8 * 1024 * 1024\n\t\t})"
+    );
+    next = next.replace(
+      /const budget\s*=\s*\{\s*maxReads:\s*2048,\s*maxBytes:\s*4\s*\*\s*1024\s*\*\s*1024\s*\};/g,
+      "const budget = {\n\t\t\tmaxReads: 4096,\n\t\t\tmaxBytes: 8 * 1024 * 1024\n\t\t};"
     );
     if (next !== content) {
       content = next;
@@ -3414,6 +3425,8 @@ function applyDistContentPatches(rawContent) {
   // 10. Dual-path maintenance.lock + session-stopped incremental watermark (graph_wm:<sessionId>)
   const rawSessionStopped =
     '\t\ttry {\n\t\t\tconst compressed = (await kv.list(KV.observations(data.sessionId))).filter((o) => o.title);\n\t\t\tif (compressed.length > 0) fireVoid("mem::graph-extract", { observations: compressed });\n\t\t} catch (err) {';
+  const rawSessionStopped0939 =
+    '\t\ttry {\n\t\t\tconst compressed = (await kv.list(KV.observations(data.sessionId))).filter((o) => o.title);\n\t\t\tif (compressed.length > 0) fireVoid("mem::graph-extract", { observations: compressed });\n\t\t\tawait nameSession(kv, data.sessionId);\n\t\t} catch (err) {';
   const v41SessionStoppedHeader = [
     "\t\ttry {",
     '\t\t\tconst lockFile = join(process.env["AGENTMEMORY_DATA_DIR"] || join(homedir(), ".agentmemory"), "maintenance.lock");',
@@ -3427,7 +3440,7 @@ function applyDistContentPatches(rawContent) {
     "\t\t\tif (!existsSync(lockFile) && !existsSync(homeLockFile)) {",
     '\t\t\t\tconst gmKey = "graph_wm:" + data.sessionId;'
   ].join("\n");
-  const v43SessionStoppedFull = [
+  const v43SessionStoppedBody = [
     "\t\ttry {",
     '\t\t\tconst lockFile = join(process.env["AGENTMEMORY_DATA_DIR"] || join(homedir(), ".agentmemory"), "maintenance.lock");',
     '\t\t\tconst homeLockFile = join(homedir(), ".agentmemory", "maintenance.lock");',
@@ -3443,13 +3456,22 @@ function applyDistContentPatches(rawContent) {
     '\t\t\t\t\tawait kv.set(KV.config, gmKey, { at: newestIso || new Date().toISOString() }).catch(() => {});',
     '\t\t\t\t\tfireVoid("mem::graph-extract", { observations: compressed });',
     "\t\t\t\t}",
-    "\t\t\t}",
+    "\t\t\t}"
+  ];
+  const v43SessionStoppedFull = [...v43SessionStoppedBody, "\t\t} catch (err) {"].join("\n");
+  const v454SessionStopped0939Full = [
+    ...v43SessionStoppedBody,
+    "\t\t\tawait nameSession(kv, data.sessionId);",
     "\t\t} catch (err) {"
   ].join("\n");
 
   if (content.includes(v41SessionStoppedHeader)) {
     content = content.split(v41SessionStoppedHeader).join(v43SessionStoppedHeader);
     filePatches.sessionStoppedWatermark = "upgraded_session_stopped_watermark_dual_path";
+    changed = true;
+  } else if (content.includes(rawSessionStopped0939)) {
+    content = content.split(rawSessionStopped0939).join(v454SessionStopped0939Full);
+    filePatches.sessionStoppedWatermark = "patched_session_stopped_watermark";
     changed = true;
   } else if (content.includes(rawSessionStopped)) {
     content = content.split(rawSessionStopped).join(v43SessionStoppedFull);
@@ -3615,20 +3637,24 @@ async function runOptimizeRam(secret) {
         function_id: "mem::graph-snapshot-rebuild",
         payload: { force: true }
       });
+      await clearSnapshotStaleControl(engine).catch(() => false);
     } finally {
       if (engine?.worker?.shutdown) {
         await engine.worker.shutdown().catch(() => {});
       }
     }
 
-    // Link any newly surfaced boundary nodes in the 500-node window
+    // Link any genuinely isolated boundary nodes (skipping viewOnlyUnlinked when globalDegrees is known)
     const afterState = await queryGraph(secret);
+    const boundaryCandidates = afterState.unlinked.filter(
+      (u) => !(afterState.globalDegrees && afterState.globalDegrees[u.id] > 0)
+    );
     let boundaryEdgesLinked = 0;
-    if (afterState.unlinked.length > 0) {
+    if (boundaryCandidates.length > 0) {
       const topAnchors = afterState.nodes.slice(0, 15).filter((a) => a.degree > 0);
       const sweepRels = [];
-      for (let i = 0; i < afterState.unlinked.length; i++) {
-        const u = afterState.unlinked[i];
+      for (let i = 0; i < boundaryCandidates.length; i++) {
+        const u = boundaryCandidates[i];
         const { anchor, relation } = pickSemanticAnchor(u, topAnchors, i);
         if (anchor && (u.name !== anchor.name || u.type !== anchor.type)) {
           sweepRels.push({
@@ -3688,13 +3714,15 @@ async function runOptimizeRam(secret) {
 async function queryGraph(secret, limit = 500, opts = {}) {
   const baseUrl = opts.baseUrl || BASE_URL;
   const fetchImpl = opts.fetchImpl || fetch;
+  const bodyPayload = { limit };
+  if (typeof opts.overview === "boolean") bodyPayload.overview = opts.overview;
   const res = await fetchImpl(`${baseUrl}/agentmemory/graph/query`, {
     method: "POST",
     headers: {
       Authorization: `Bearer ${secret}`,
       "Content-Type": "application/json"
     },
-    body: JSON.stringify({ limit })
+    body: JSON.stringify(bodyPayload)
   });
   if (!res.ok) throw new Error(`graph/query failed: HTTP ${res.status}`);
   const data = await res.json();
@@ -3713,8 +3741,15 @@ async function queryGraph(secret, limit = 500, opts = {}) {
     .map((n, idx) => ({ ...n, idx, degree: degrees[n.id] || 0 }))
     .filter((n) => !linkedIds.has(n.id));
 
+  const globalDegrees =
+    data.degrees && typeof data.degrees === "object" && !Array.isArray(data.degrees)
+      ? data.degrees
+      : null;
+
   return {
     data,
+    fromSnapshot: Boolean(data.fromSnapshot),
+    globalDegrees,
     nodes: nodes.map((n, idx) => ({ ...n, idx, degree: degrees[n.id] || 0 })),
     edges,
     unlinked,
@@ -3993,14 +4028,17 @@ async function applyDirectXmlLinks(secret, entities, relationships, options = {}
 async function rebuildSnapshot(secret, options = {}) {
   const baseUrl = options.baseUrl || BASE_URL;
   const fetchImpl = options.fetchImpl || fetch;
-  await fetchImpl(`${baseUrl}/agentmemory/graph/snapshot-rebuild`, {
+  const res = await fetchImpl(`${baseUrl}/agentmemory/graph/snapshot-rebuild`, {
     method: "POST",
     headers: {
       Authorization: `Bearer ${secret}`,
       "Content-Type": "application/json"
     },
     body: JSON.stringify({})
-  }).catch(() => {});
+  }).catch(() => null);
+  if ((!res || res.ok) && options.engine) {
+    await clearSnapshotStaleControl(options.engine).catch(() => false);
+  }
 }
 
 /**
@@ -5036,7 +5074,9 @@ async function runMaintainCycle(deps = {}, options = {}) {
   const dedupFn = deps.dedupFn || executeDeduplication;
   const removeSelfLoopsFn = deps.removeSelfLoopsFn || removeSelfLoopEdges;
   const beautifyFn = deps.beautifyFn || runBeautify;
-  const queryGraphFn = deps.queryGraphFn || ((s) => queryGraph(s, 500, { baseUrl, fetchImpl }));
+  const queryGraphFn =
+    deps.queryGraphFn ||
+    ((s, lim = 500, opts = {}) => queryGraph(s, lim, { baseUrl, fetchImpl, ...opts }));
   const verifyFn = deps.verifyFn || runVerifyJson;
   const reclaimFn = deps.reclaimFn || reclaimDeadRetrievalAndOrphanKeys;
   const compactGraveyardFn = deps.compactGraveyardFn || compactGraveyardFile;
@@ -5044,10 +5084,12 @@ async function runMaintainCycle(deps = {}, options = {}) {
   const mergePlanFn = deps.mergePlanFn || applySemanticMergePlan;
   const budgetSimFn = deps.budgetSimFn || runBudgetSimulation;
   const compactEdgesFn = deps.compactEdgesFn || compactRedundantEdges;
-  const rebuildFn = deps.rebuildFn || rebuildSnapshot;
 
   const ownsEngine = !deps.engine;
   const engine = deps.engine || (await createGraphKvEngine("graph-linker-maintain"));
+  const rebuildFn =
+    deps.rebuildFn ||
+    ((s, opts = {}) => rebuildSnapshot(s, { baseUrl, fetchImpl, engine, ...opts }));
 
   try {
     if (dryRun) {
@@ -5450,7 +5492,7 @@ function evaluateVerifyInvariants(metrics, strict = false) {
 }
 
 /**
- * Non-destructive v4.5.3 verification gate (--verify-json [--strict]).
+ * Non-destructive v4.5.4 verification gate (--verify-json [--strict]).
  */
 async function runVerifyJson(deps = {}, options = {}) {
   const secret = deps.secret ?? getSecret();
@@ -5519,11 +5561,42 @@ async function runVerifyJson(deps = {}, options = {}) {
       audit.summary?.estimatedNodesReducible
     );
     const truncated = Boolean(graphState.data?.truncated);
-    const budget = estimateSubgraphReadCost(
-      graphState.nodes,
-      audit.allEdges || graphState.edges || []
-    );
-    const budgetExhausted = Boolean(budget.wouldTruncate);
+    const overviewFromSnapshot = Boolean(graphState.data?.fromSnapshot);
+    let budget;
+    let budgetExhausted;
+    let budgetSource = "live_query";
+    if (overviewFromSnapshot) {
+      const inventoryState = await queryGraph(secret, 500, {
+        baseUrl,
+        fetchImpl,
+        overview: false
+      }).catch(() => null);
+      if (
+        inventoryState &&
+        !inventoryState.data?.fromSnapshot &&
+        Array.isArray(inventoryState.nodes)
+      ) {
+        budget = estimateSubgraphReadCost(
+          inventoryState.nodes,
+          audit.allEdges || inventoryState.edges || []
+        );
+        budgetExhausted = Boolean(budget.wouldTruncate);
+        budgetSource = "inventory_page";
+      } else {
+        budget = estimateSubgraphReadCost(
+          graphState.nodes,
+          audit.allEdges || graphState.edges || []
+        );
+        budgetExhausted = false;
+        budgetSource = "snapshot";
+      }
+    } else {
+      budget = estimateSubgraphReadCost(
+        graphState.nodes,
+        audit.allEdges || graphState.edges || []
+      );
+      budgetExhausted = Boolean(budget.wouldTruncate);
+    }
     const maintenanceLockActive = fs.existsSync(maintenanceLockPath);
     const coverage =
       (statsData?.coverage && statsData.coverage !== "unknown"
@@ -5565,6 +5638,9 @@ async function runVerifyJson(deps = {}, options = {}) {
         auditReducible,
         truncated,
         pageTruncated: truncated,
+        fromSnapshot: overviewFromSnapshot,
+        snapshotStale: Boolean(control?.snapshotStale),
+        budgetSource,
         budgetExhausted,
         estimatedReads: budget.estimatedReads,
         maxReads: budget.maxReads,
@@ -5612,7 +5688,7 @@ async function withGraphDeps(workerLabel, secret, fn) {
     namespace: III_NAMESPACE,
     queryGraph,
     applyDirectXmlLinks,
-    rebuildSnapshot
+    rebuildSnapshot: (s, opts = {}) => rebuildSnapshot(s, { engine, ...opts })
   };
   try {
     return await fn(deps);
@@ -5824,6 +5900,8 @@ async function main() {
         {
           version: VERSION,
           maintenanceLockActive: fs.existsSync(MAINTENANCE_LOCK_PATH),
+          fromSnapshot: Boolean(data.fromSnapshot),
+          snapshotStale: Boolean(indexData?.control?.snapshotStale),
           indexState: indexData?.state ?? null,
           singleScopeBytes:
             typeof indexData?.singleScopeBytes === "number" ? indexData.singleScopeBytes : null,
@@ -6490,6 +6568,7 @@ export {
   runBeautify,
   applyDirectXmlLinks,
   rebuildSnapshot,
+  clearSnapshotStaleControl,
   parseFlagNumber,
   parseFlagString,
   findPositionalPayloadArg,

@@ -1,4 +1,4 @@
-# AgentMemory Knowledge Graph Linker Reference (v4.5.3)
+# AgentMemory Knowledge Graph Linker Reference (v4.5.4)
 
 ## 1. The `maxReads: 4096` KV Budget Architecture
 
@@ -134,15 +134,15 @@ In AgentMemory, every node and edge lives across **5 synchronized KV layers** in
 ### Verification Gate (`--verify-json [--strict]`)
 `runVerifyJson` & `evaluateVerifyInvariants` run a non-destructive read-only sweep combining `POST /agentmemory/graph/query` (`limit: 500`), `GET /agentmemory/graph/index`, `GET /agentmemory/graph/stats`, `performGraphAudit`, `estimateSubgraphReadCost`, and `maintenance.lock` status:
 - Counts non-self-loop global degrees separately from `selfLoopCount` and splits `unlinkedCount` into `trulyIsolatedViewCount` (`nonSelfDeg === 0`) and `viewOnlyUnlinkedCount` (`nonSelfDeg >= 1`).
-- Returns `{ status: "verified" | "failed", version: "4.5.3", strict, invariants: { unlinkedCount, trulyIsolatedViewCount, viewOnlyUnlinkedCount, globalDeg0Count, selfLoopCount, incompleteRecords, auditReducible, truncated, pageTruncated, budgetExhausted, estimatedReads, maxReads, headroomReads, maintenanceLockActive, coverage, indexState, indexReady, indexSchema, singleScopeBytes, viewNodes, viewEdges, totalStoreNodes, totalStoreEdges, ... }, checks: { viewLinked, noTrulyIsolatedInView, globalConnected, noSelfLoops, indexComplete, auditClean, untruncated, budgetWithinLimit, strictBudgetOk, indexReady, maintenanceUnlocked } }`.
+- Returns `{ status: "verified" | "failed", version: "4.5.4", strict, invariants: { unlinkedCount, trulyIsolatedViewCount, viewOnlyUnlinkedCount, globalDeg0Count, selfLoopCount, incompleteRecords, auditReducible, truncated, pageTruncated, fromSnapshot, snapshotStale, budgetSource, budgetExhausted, estimatedReads, maxReads, headroomReads, maintenanceLockActive, coverage, indexState, indexReady, indexSchema, singleScopeBytes, viewNodes, viewEdges, totalStoreNodes, totalStoreEdges, ... }, checks: { viewLinked, noTrulyIsolatedInView, globalConnected, noSelfLoops, indexComplete, auditClean, untruncated, budgetWithinLimit, strictBudgetOk, indexReady, maintenanceUnlocked } }`.
 - Exits `0` iff `trulyIsolatedViewCount === 0 && globalDeg0Count === 0 && selfLoopCount === 0 && incompleteRecords === 0 && auditReducible === 0 && (!strict || !budgetExhausted)` (keeps legacy `viewLinked` fallback when `trulyIsolatedViewCount` is omitted); otherwise exits `1`.
-- Note on `@agentmemory/agentmemory` pagination vs. read budget: `POST /agentmemory/graph/query { limit: 500 }` sets `truncated: true` whenever `totalStoreNodes > 500` (non-null cursor) OR `reader.exhausted` exceeds `maxReads: 4096`. `runVerifyJson` computes `budgetExhausted` directly via `estimateSubgraphReadCost(viewNodes, allEdges)` (`estimatedReads > 4096`), keeping `pageTruncated` informational so healthy stores with `> 500` nodes pass `--verify-json --strict` whenever `estimatedReads <= 4096`.
+- Note on `@agentmemory/agentmemory` pagination, `0.9.39` snapshot overview, and read budget: on `0.9.39+`, unfiltered `POST /agentmemory/graph/query { limit: 500 }` returns `fromSnapshot: true` (top-500 ranked hubs in O(1) snapshot reads). `runVerifyJson` and `edge-compactor.mjs` explicitly probe `{ limit: 500, overview: false }` to measure `GraphIndexReader` `4096`-read budget on the inventory page (`budgetSource: "inventory_page"`), preventing top-500 snapshot hubs from false-failing `--strict` or triggering unintended hub compaction.
 
 ---
 
-## 7. Real `iii-engine` RAM, `0.9.35–0.9.38` Compatibility & Extraction Optimization (`--optimize-ram`, `--reclaim-dead`, `--heal`)
+## 7. Real `iii-engine` RAM, `0.9.35–0.9.39` Compatibility & Extraction Optimization (`--optimize-ram`, `--reclaim-dead`, `--heal`)
 
-Why AgentMemory grows in RAM/disk and drops frames on `@agentmemory/agentmemory@0.9.35–0.9.38` (`iii 0.25.1`):
+Why AgentMemory grows in RAM/disk and drops frames on `@agentmemory/agentmemory@0.9.35–0.9.39` (`iii 0.25.1`):
 - `state_store.db` is loaded completely into `state-0.22.22` worker RAM (~4x JSON-to-Rust expansion). Deleting nodes/edges historically overwrote `record:*` with tombstones and retained empty posting roots.
 - `worker-compose.yaml` sets `AGENTMEMORY_DATA_DIR=~/Library/Application Support/agentmemory`, while `graph-linker` / `smart-router` write `~/.agentmemory/maintenance.lock`.
 - `state::list_keys` on unsharded legacy `schema: 2` retrieval data exceeded the 64 MiB (`67108864` byte) `iii` WebSocket limit (`schema: 3` sharded retrieval data across 64 scopes, and `schema: 5` further compacts digests, inline postings, and derived record postings).
@@ -150,9 +150,9 @@ Why AgentMemory grows in RAM/disk and drops frames on `@agentmemory/agentmemory@
 `node graph-linker.mjs --optimize-ram` / `--heal` / `--reclaim-dead`:
 1. Tunes `~/.agentmemory/.env` with **`MAX_OBS_PER_SESSION=0`** (unlimited observations per session, preventing dead-letter drops) and `AGENTMEMORY_CAPTURE_OUTPUT_MAX=3500`.
 2. Patches `dist/*.mjs` across all 10 runtime anchors via `applyDistContentPatches`:
-   - `maxReads: 4096` (`8MB`), `parseAttrs` XML decoding, AND `parseTemporalGraphXml` XML attribute/property decoding.
+   - `maxReads: 4096` (`8MB`) across inline `state`/`kv` readers AND `0.9.39` `const budget` blocks, `parseAttrs` XML decoding, AND `parseTemporalGraphXml` XML attribute/property decoding.
    - **`MAX_HEURISTIC_EDGES_PER_OBS = 4`** (reduced from `12`) and **`mem::graph-extract` `obsIds.slice(-32)`** audit target cap.
-   - **Dual-path `maintenance.lock` guards** checking both `AGENTMEMORY_DATA_DIR/maintenance.lock` and `~/.agentmemory/maintenance.lock` in `mem::graph-extract` and `event::session::stopped` (`graph_wm:<sessionId>`).
+   - **Dual-path `maintenance.lock` guards** checking both `AGENTMEMORY_DATA_DIR/maintenance.lock` and `~/.agentmemory/maintenance.lock` in `mem::graph-extract` and `event::session::stopped` (`graph_wm:<sessionId>`, preserving `0.9.39` `await nameSession(kv, data.sessionId)`).
    - **`extractGraphHeuristics` & `mem::graph-extract` noise/orphan guard**: Normalizes NFKC + Unicode hyphens, drops scratch paths & unmapped CJK, and filters degree-0 orphan nodes unless `isDirectXml || allowIsolated === true`.
 3. `createApplyRetrievalRecord` uses `kvDelete` on deleted records (`input === null`) and prunes empty roots (`compact` schema 4/5 deletes any root at `count === 0`, while schema <= 3 preserves empty inventory roots), routing via `retrievalDataScope(control, key)` across schema 2 or 64-shard schema 3/4/5. `--reclaim-dead` uses `resolveRetrievalDataBinPaths` to discover schema 2 `.bin` or schema 3/4/5 `mem%3Agraph%3Aretrieval-data%3Ashard%3A00..3f.bin` snapshots (including `:generation:<uuid>` suffixes), verifies every candidate live via `kvGet(scopeFor(key), key)` (`{ row: null }` tombstones with or without `.postings`), and sweeps orphaned `node-degree`/`name-index`/`edge-key` keys without calling `kvList` on retrieval data. `listScopeWithFallback` chunks `state::get` by key whenever `payload_too_large` occurs.
 
@@ -176,6 +176,11 @@ Additional v4.4 router hardening:
 ---
 
 ## 9. Changelog
+
+### v4.5.4 (2026-12-21) — `@agentmemory/agentmemory@0.9.39` Snapshot-Overview Budget Safety, `snapshotStale` Clearing & Dist Patches
+- **Snapshot-Overview vs. Inventory Read-Budget Separation (`edge-compactor.mjs`, `graph-linker.mjs`, `semantic-planner.mjs`)**: Updated `queryGraph`, `resolveGraphInputs`, `runVerifyJson`, `runMaintainCycle`, and `buildSemanticLinkBatch` to pass `overview: false` when simulating/compacting the `GraphIndexReader` `4096`-read budget on `0.9.39+` (where default `{ limit: 500 }` returns `fromSnapshot: true` top-500 hubs with `degrees`), preventing false `--strict` failures and accidental top-hub compaction. Added `fromSnapshot`, `snapshotStale`, and `budgetSource` telemetry to `--verify-json` and `--status`, and guarded `--optimize-ram` boundary sweep against `globalDegrees[id] > 0`.
+- **`0.9.39` `snapshotStale` Flag Clearing (`clearSnapshotStaleControl`)**: Cleared `control.snapshotStale` (while honoring `pending` / `batchPending`) right after `mem::graph-snapshot-rebuild` across `triggerSnapshotRebuild`, `rebuildSnapshot`, and inline rebuild callers so `readRanking()` serves clean top-500 snapshot previews immediately after maintenance.
+- **Updated `0.9.39` Dist Patch Anchors (`applyDistContentPatches`)**: Extended `maxReads4096` to patch `0.9.39`'s `const budget = { maxReads: 2048, maxBytes: 4 * 1024 * 1024 };` and `createGraphIndexReader(kv, ...)` alongside `state` readers, and extended `sessionStoppedWatermark` to match `0.9.39`'s `event::session::stopped` block while preserving `await nameSession(kv, data.sessionId);`; bumped `VERSION` / `PLANNER_VERSION` to `"4.5.4"` (`51/51` unit tests passing).
 
 ### v4.5.3 (2026-12-19) — Zero-Fabrication `runBeautify`, Self-Loop Cleanup & `viewOnlyUnlinked` Verification Separation
 - **Zero-Fabrication `runBeautify` & `pickAnchorForIsolatedNode` (`graph-linker.mjs`)**: Stopped `runBeautify` from force-linking `viewOnlyUnlinked` (`globalDeg >= 1`) nodes via round-robin `uses` `w=0.9` edges by default (`forceViewLinks = false`, opt-in via `--force-view-links`). Links ONLY genuinely isolated nodes (`globalDeg === 0`) via 3-priority `pickAnchorForIsolatedNode`: shared observation (`related_to`, `w=0.4`) -> same-domain token overlap (`related_to`, `w=0.35`) -> domain anchor fallback (`related_to`, `w=0.35`), avoiding redundant `rebuildSnapshot` calls when zero edits occur.

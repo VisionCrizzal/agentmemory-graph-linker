@@ -22,7 +22,7 @@ import {
   triggerSnapshotRebuild as compactorRebuildSnapshot
 } from "./edge-compactor.mjs";
 
-export const PLANNER_VERSION = "4.5.3";
+export const PLANNER_VERSION = "4.5.4";
 
 const HOME = os.homedir();
 const DEFAULT_AGENTMEMORY_DIR =
@@ -1825,19 +1825,23 @@ function classifyDomain(node) {
   return best;
 }
 
-async function fetchViewGraph(deps) {
+async function fetchViewGraph(deps, opts = {}) {
   if (typeof deps?.queryGraph === "function") {
-    return deps.queryGraph(deps.secret, 500);
+    return Object.keys(opts).length > 0
+      ? deps.queryGraph(deps.secret, 500, opts)
+      : deps.queryGraph(deps.secret, 500);
   }
   if (deps?.secret && typeof fetch === "function") {
     const baseUrl = deps.baseUrl || DEFAULT_BASE_URL;
+    const bodyPayload = { limit: 500 };
+    if (typeof opts.overview === "boolean") bodyPayload.overview = opts.overview;
     const res = await fetch(`${baseUrl}/agentmemory/graph/query`, {
       method: "POST",
       headers: {
         Authorization: `Bearer ${deps.secret}`,
         "Content-Type": "application/json"
       },
-      body: JSON.stringify({ limit: 500 })
+      body: JSON.stringify(bodyPayload)
     });
     if (!res.ok) throw new Error(`graph/query failed: HTTP ${res.status}`);
     const data = await res.json();
@@ -2040,7 +2044,17 @@ export async function buildSemanticLinkBatch(deps, options = {}) {
     globalIncidentById.get(e.targetNodeId).push(e);
   }
 
-  const budgetCost = estimateSubgraphReadCost(viewNodes, storeEdges);
+  const viewFromSnapshot = Boolean(viewRes?.data?.fromSnapshot);
+  let budgetNodes = viewNodes;
+  if (viewFromSnapshot) {
+    const inventoryRes = await fetchViewGraph(deps, { overview: false }).catch(() => null);
+    if (inventoryRes?.nodes?.length && !inventoryRes.data?.fromSnapshot) {
+      budgetNodes = inventoryRes.nodes.filter((n) => n && n.id && !n.stale);
+    } else {
+      budgetNodes = storeNodes.slice(0, 500);
+    }
+  }
+  const budgetCost = estimateSubgraphReadCost(budgetNodes, storeEdges);
 
   const trulyIsolatedCandidates = [];
   const viewOnlyUnlinkedCandidates = [];
@@ -2313,7 +2327,8 @@ export async function buildSemanticLinkBatch(deps, options = {}) {
       estimatedReads: budgetCost.estimatedReads,
       maxReads: budgetCost.maxReads,
       wouldTruncate: budgetCost.wouldTruncate,
-      headroomReads: budgetCost.headroomReads
+      headroomReads: budgetCost.headroomReads,
+      fromSnapshot: viewFromSnapshot
     },
     allowedRelations: [
       "implements",

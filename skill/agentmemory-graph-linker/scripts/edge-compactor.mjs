@@ -249,11 +249,13 @@ export async function resolveGraphInputs(deps = {}, options = {}) {
   let liveTruncated = null;
   let liveQueryAvailable = false;
   let liveWarning = null;
+  let liveFromSnapshot = false;
 
   if (!pageNodes) {
     let queryPayload = null;
+    const overview = typeof options.overview === "boolean" ? options.overview : false;
     if (typeof deps?.queryGraph === "function") {
-      const res = await deps.queryGraph(deps.secret, queryLimit);
+      const res = await deps.queryGraph(deps.secret, queryLimit, { overview });
       queryPayload = res?.data && Array.isArray(res?.nodes) ? res.data : res;
       if (res && Array.isArray(res.nodes) && !queryPayload.nodes) {
         queryPayload = { ...queryPayload, nodes: res.nodes, edges: res.edges || [] };
@@ -268,7 +270,7 @@ export async function resolveGraphInputs(deps = {}, options = {}) {
           const res = await fetchImpl(`${cleanBase}/agentmemory/graph/query`, {
             method: "POST",
             headers,
-            body: JSON.stringify({ limit: queryLimit })
+            body: JSON.stringify({ limit: queryLimit, overview })
           });
           if (res && res.ok) {
             queryPayload = await res.json();
@@ -280,10 +282,7 @@ export async function resolveGraphInputs(deps = {}, options = {}) {
     }
 
     if (queryPayload && Array.isArray(queryPayload.nodes)) {
-      pageNodes = dedupePageNodes(queryPayload.nodes);
-      pageEdgesCount = Array.isArray(queryPayload.edges)
-        ? queryPayload.edges.length
-        : null;
+      liveFromSnapshot = Boolean(queryPayload.fromSnapshot);
       if (typeof queryPayload.totalNodes === "number") {
         totalStoreNodes = queryPayload.totalNodes;
       }
@@ -295,6 +294,17 @@ export async function resolveGraphInputs(deps = {}, options = {}) {
       }
       liveWarning = queryPayload.warning ?? null;
       liveQueryAvailable = true;
+      if (liveFromSnapshot && !options.allowSnapshotBudget) {
+        // v0.9.39+ snapshot-served overview (top-500 hubs) does not traverse GraphIndexReader adjacency;
+        // evaluate/compact GraphIndexReader read budget against the LIFO inventory page instead.
+        pageNodes = dedupePageNodes(selectLifoPageNodes(allNodes, queryLimit));
+        pageEdgesCount = null;
+      } else {
+        pageNodes = dedupePageNodes(queryPayload.nodes);
+        pageEdgesCount = Array.isArray(queryPayload.edges)
+          ? queryPayload.edges.length
+          : null;
+      }
     } else {
       pageNodes = dedupePageNodes(selectLifoPageNodes(allNodes, queryLimit));
     }
@@ -317,6 +327,7 @@ export async function resolveGraphInputs(deps = {}, options = {}) {
     totalStoreNodes,
     totalStoreEdges,
     liveTruncated,
+    liveFromSnapshot,
     liveQueryAvailable,
     liveWarning,
     allNodes,
@@ -583,9 +594,37 @@ function appendEdgeCompactionGraveyard(graveyardPath, items, nodeById) {
   return items.length;
 }
 
+/**
+ * Clears the v0.9.39+ `snapshotStale` flag on `mem:graph:retrieval-control/current`
+ * after a clean snapshot rebuild so `queryGraphIndex` serves top-500 ranked previews.
+ */
+export async function clearSnapshotStaleControl(engine) {
+  if (!engine || typeof engine.kvGet !== "function" || typeof engine.kvSet !== "function") {
+    return false;
+  }
+  const control = await engine.kvGet("mem:graph:retrieval-control", "current").catch(() => null);
+  if (
+    !control ||
+    typeof control !== "object" ||
+    !control.snapshotStale ||
+    control.pending ||
+    control.batchPending
+  ) {
+    return false;
+  }
+  const { snapshotStale: _stale, ...clean } = control;
+  await engine.kvSet("mem:graph:retrieval-control", "current", {
+    ...clean,
+    revision: Number.isFinite(Number(clean.revision)) ? Number(clean.revision) + 1 : 1,
+    updatedAt: new Date().toISOString()
+  });
+  return true;
+}
+
 export async function triggerSnapshotRebuild(deps, options = {}) {
   if (typeof deps?.rebuildSnapshot === "function") {
     await deps.rebuildSnapshot(deps.secret);
+    await clearSnapshotStaleControl(deps?.engine).catch(() => false);
     return true;
   }
   if (typeof deps?.engine?.worker?.trigger === "function") {
@@ -599,6 +638,7 @@ export async function triggerSnapshotRebuild(deps, options = {}) {
       function_id: "mem::graph-snapshot-rebuild",
       payload: { force: true }
     });
+    await clearSnapshotStaleControl(deps?.engine).catch(() => false);
     return true;
   }
   const fetchImpl = deps?.fetch || options.fetch || globalThis.fetch;
@@ -611,6 +651,9 @@ export async function triggerSnapshotRebuild(deps, options = {}) {
       headers,
       body: JSON.stringify({})
     });
+    if (res?.ok) {
+      await clearSnapshotStaleControl(deps?.engine).catch(() => false);
+    }
     return Boolean(res?.ok);
   }
   return false;
@@ -672,6 +715,7 @@ export async function runBudgetSimulation(deps = {}, options = {}) {
     scope: globalMode ? "global" : "page",
     queryLimit: inputs.queryLimit,
     liveQueryAvailable: inputs.liveQueryAvailable,
+    fromSnapshot: inputs.liveFromSnapshot,
     truncated,
     liveTruncated: inputs.liveTruncated,
     liveWarning: inputs.liveWarning,
