@@ -11,6 +11,8 @@ import {
   runBudgetSimulation,
   compactRedundantEdges,
   clearSnapshotStaleControl,
+  buildGraphSnapshotPayload,
+  rebuildSnapshotFromKv,
   triggerSnapshotRebuild
 } from "../skill/agentmemory-graph-linker/scripts/edge-compactor.mjs";
 
@@ -415,4 +417,72 @@ test("v4.5.4 runBudgetSimulation passes overview: false, avoids snapshot top-hub
   });
   assert.equal(await clearSnapshotStaleControl(engine), false);
   assert.equal((await engine.kvGet("mem:graph:retrieval-control", "current")).snapshotStale, true);
+});
+
+test("v4.5.4 buildGraphSnapshotPayload & rebuildSnapshotFromKv recover from daemon 6000ms timeout / >25k ceiling", async () => {
+  const nodes = [
+    { id: "hub", name: "Hub", type: "project" },
+    { id: "a", name: "Alpha", type: "concept" },
+    { id: "b", name: "Beta", type: "concept" },
+    { id: "stale_n", name: "Stale", type: "concept", stale: true }
+  ];
+  const edges = [
+    { id: "e1", sourceNodeId: "hub", targetNodeId: "a", type: "uses", weight: 0.9, isLatest: true },
+    { id: "e2", sourceNodeId: "hub", targetNodeId: "b", type: "uses", weight: 0.9, isLatest: true },
+    { id: "e_self", sourceNodeId: "hub", targetNodeId: "hub", type: "uses", weight: 0.9, isLatest: true },
+    { id: "e_old", sourceNodeId: "a", targetNodeId: "b", type: "uses", weight: 0.9, isLatest: false },
+    { id: "e_dangling", sourceNodeId: "hub", targetNodeId: "stale_n", type: "related_to", weight: 0.4, isLatest: true }
+  ];
+  const control = {
+    status: "ready",
+    revision: 12,
+    snapshotStale: true,
+    nodes: 3,
+    edges: 2,
+    nodesByType: { project: 1, concept: 2 },
+    edgesByType: { uses: 2 }
+  };
+
+  const payload = buildGraphSnapshotPayload(nodes, edges, { control, topLimit: 2 });
+  assert.equal(payload.version, 1);
+  assert.equal(payload.dirty, false);
+  assert.equal(payload.stats.totalNodes, 3);
+  assert.equal(payload.stats.totalEdges, 2);
+  assert.equal(payload.topNodes.length, 2);
+  assert.equal(payload.topNodes[0].id, "hub");
+  assert.equal(payload.topDegrees.hub, 2);
+  assert.equal(payload.topEdges.length, 1);
+  assert.equal(payload.topEdges[0].id, "e1");
+
+  // Simulate daemon HTTP returning HTTP 200 with { success: false, error: "exceeded 6000ms budget" }
+  const engine = createMockEngine({ nodes, edges, control });
+  const okHttp = await triggerSnapshotRebuild({
+    engine,
+    secret: "s",
+    baseUrl: "http://mock.local",
+    fetch: async () => ({
+      ok: true,
+      async json() {
+        return { success: false, error: "graph-snapshot-rebuild enumeration: exceeded 6000ms budget" };
+      }
+    })
+  });
+  assert.equal(okHttp, true);
+  const storedSnap = await engine.kvGet("mem:graph:snapshot", "current");
+  assert.equal(storedSnap.version, 1);
+  assert.equal(storedSnap.dirty, false);
+  assert.equal(storedSnap.stats.totalNodes, 3);
+  assert.equal(storedSnap.stats.totalEdges, 2);
+  assert.equal(storedSnap.topNodes.length, 3);
+  assert.equal(storedSnap.topEdges.length, 2);
+  const ctrlAfter = await engine.kvGet("mem:graph:retrieval-control", "current");
+  assert.equal("snapshotStale" in ctrlAfter, false);
+  assert.equal(ctrlAfter.revision, 13);
+
+  // Direct rebuildSnapshotFromKv check
+  const direct = await rebuildSnapshotFromKv(engine, { topLimit: 2 });
+  assert.equal(direct.success, true);
+  assert.equal(direct.source, "kv_fallback");
+  assert.equal(direct.topNodes, 2);
+  assert.equal(direct.maxTopDegree, 2);
 });

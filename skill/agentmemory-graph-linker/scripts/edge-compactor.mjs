@@ -595,6 +595,150 @@ function appendEdgeCompactionGraveyard(graveyardPath, items, nodeById) {
 }
 
 /**
+ * Builds a `mem:graph:snapshot` (`version: 1`, `dirty: false`) payload matching
+ * `@agentmemory/agentmemory@0.9.39` `readRanking()` invariants 1-to-1:
+ *  - Deduplicates live nodes (`!stale`) and live non-self-loop edges (`!stale && isLatest !== false`)
+ *  - Ranks top-N hubs (default 500) by live degree descending
+ *  - Aligns `stats.totalNodes` / `stats.totalEdges` with `control` when provided
+ */
+export function buildGraphSnapshotPayload(nodes = [], edges = [], options = {}) {
+  const topLimit =
+    Number.isFinite(Number(options.topLimit)) && Number(options.topLimit) > 0
+      ? Math.floor(Number(options.topLimit))
+      : 500;
+  const control = options.control && typeof options.control === "object" ? options.control : null;
+
+  const liveNodeMap = new Map();
+  for (const n of nodes || []) {
+    if (!n || typeof n.id !== "string" || !n.id || typeof n.name !== "string" || n.stale) continue;
+    if (!liveNodeMap.has(n.id)) liveNodeMap.set(n.id, n);
+  }
+  const liveNodes = Array.from(liveNodeMap.values());
+
+  const liveEdgeMap = new Map();
+  for (const e of edges || []) {
+    if (!e || typeof e.id !== "string" || !e.id || e.stale || e.isLatest === false) continue;
+    if (!e.sourceNodeId || !e.targetNodeId || e.sourceNodeId === e.targetNodeId) continue;
+    if (!liveNodeMap.has(e.sourceNodeId) || !liveNodeMap.has(e.targetNodeId)) continue;
+    if (!liveEdgeMap.has(e.id)) liveEdgeMap.set(e.id, e);
+  }
+  const liveEdges = Array.from(liveEdgeMap.values());
+
+  const degree = new Map();
+  for (const e of liveEdges) {
+    degree.set(e.sourceNodeId, (degree.get(e.sourceNodeId) || 0) + 1);
+    degree.set(e.targetNodeId, (degree.get(e.targetNodeId) || 0) + 1);
+  }
+
+  const totalNodes =
+    control && Number.isSafeInteger(control.nodes) && control.nodes >= 0
+      ? control.nodes
+      : liveNodes.length;
+  const totalEdges =
+    control && Number.isSafeInteger(control.edges) && control.edges >= 0
+      ? control.edges
+      : liveEdges.length;
+
+  const ranked = [...liveNodes]
+    .sort(
+      (a, b) =>
+        (degree.get(b.id) || 0) - (degree.get(a.id) || 0) ||
+        String(a.id).localeCompare(String(b.id))
+    )
+    .slice(0, Math.min(topLimit, totalNodes));
+
+  const rankedIds = new Set(ranked.map((n) => n.id));
+  let topEdges = liveEdges.filter(
+    (e) => rankedIds.has(e.sourceNodeId) && rankedIds.has(e.targetNodeId)
+  );
+  if (topEdges.length > totalEdges) {
+    topEdges = topEdges.slice(0, totalEdges);
+  }
+
+  const topDegrees = {};
+  for (const n of ranked) {
+    topDegrees[n.id] = degree.get(n.id) || 0;
+  }
+
+  let nodesByType;
+  if (control?.nodesByType && typeof control.nodesByType === "object") {
+    nodesByType = { ...control.nodesByType };
+  } else {
+    nodesByType = {};
+    for (const n of liveNodes) nodesByType[n.type] = (nodesByType[n.type] || 0) + 1;
+  }
+
+  let edgesByType;
+  if (control?.edgesByType && typeof control.edgesByType === "object") {
+    edgesByType = { ...control.edgesByType };
+  } else {
+    edgesByType = {};
+    for (const e of liveEdges) edgesByType[e.type] = (edgesByType[e.type] || 0) + 1;
+  }
+
+  return {
+    version: 1,
+    topNodes: ranked,
+    topEdges,
+    topDegrees,
+    stats: {
+      totalNodes,
+      totalEdges,
+      nodesByType,
+      edgesByType
+    },
+    updatedAt: options.now || new Date().toISOString(),
+    dirty: false
+  };
+}
+
+/**
+ * Rebuilds `mem:graph:snapshot/current` out-of-process using chunked `engine.kvList`
+ * (immune to daemon 6000ms `LIVE_ENUMERATION_BUDGET_MS` and 25k `REBUILD_SAFE_NODE_CEILING`),
+ * then clears `snapshotStale` on `mem:graph:retrieval-control/current`.
+ */
+export async function rebuildSnapshotFromKv(engine, options = {}) {
+  if (!engine || typeof engine.kvList !== "function" || typeof engine.kvSet !== "function") {
+    return { success: false, source: "kv_fallback", error: "engine with kvList/kvSet is required" };
+  }
+  const started = Date.now();
+  const [nodes, edges, control] = await Promise.all([
+    Array.isArray(options.allNodes) ? options.allNodes : engine.kvList("mem:graph:nodes"),
+    Array.isArray(options.allEdges) ? options.allEdges : engine.kvList("mem:graph:edges"),
+    typeof engine.kvGet === "function"
+      ? engine.kvGet("mem:graph:retrieval-control", "current").catch(() => null)
+      : Promise.resolve(null)
+  ]);
+
+  const snapshot = buildGraphSnapshotPayload(nodes, edges, {
+    control,
+    topLimit: options.topLimit ?? 500,
+    now: options.now
+  });
+
+  await engine.kvSet("mem:graph:snapshot", "current", snapshot);
+  const snapshotStaleCleared = await clearSnapshotStaleControl(engine).catch(() => false);
+  const payloadBytes = Buffer.byteLength(JSON.stringify(snapshot), "utf8");
+
+  return {
+    success: true,
+    source: "kv_fallback",
+    totalNodes: snapshot.stats.totalNodes,
+    totalEdges: snapshot.stats.totalEdges,
+    topNodes: snapshot.topNodes.length,
+    topEdges: snapshot.topEdges.length,
+    maxTopDegree: snapshot.topNodes.length ? snapshot.topDegrees[snapshot.topNodes[0].id] || 0 : 0,
+    minTopDegree: snapshot.topNodes.length
+      ? snapshot.topDegrees[snapshot.topNodes[snapshot.topNodes.length - 1].id] || 0
+      : 0,
+    payloadBytes,
+    snapshotStaleCleared,
+    updatedAt: snapshot.updatedAt,
+    tookMs: Date.now() - started
+  };
+}
+
+/**
  * Clears the v0.9.39+ `snapshotStale` flag on `mem:graph:retrieval-control/current`
  * after a clean snapshot rebuild so `queryGraphIndex` serves top-500 ranked previews.
  */
@@ -623,7 +767,17 @@ export async function clearSnapshotStaleControl(engine) {
 
 export async function triggerSnapshotRebuild(deps, options = {}) {
   if (typeof deps?.rebuildSnapshot === "function") {
-    await deps.rebuildSnapshot(deps.secret);
+    const res = await deps.rebuildSnapshot(deps.secret);
+    if (
+      res &&
+      typeof res === "object" &&
+      res.success === false &&
+      deps?.engine &&
+      !options.noKvFallback
+    ) {
+      const fb = await rebuildSnapshotFromKv(deps.engine, options);
+      return Boolean(fb?.success);
+    }
     await clearSnapshotStaleControl(deps?.engine).catch(() => false);
     return true;
   }
@@ -633,28 +787,59 @@ export async function triggerSnapshotRebuild(deps, options = {}) {
       options.namespace ||
       process.env.AGENTMEMORY_NAMESPACE ||
       "agentmemory-3111";
-    await deps.engine.worker.trigger({
-      namespace,
-      function_id: "mem::graph-snapshot-rebuild",
-      payload: { force: true }
-    });
-    await clearSnapshotStaleControl(deps?.engine).catch(() => false);
-    return true;
+    let workerOk = false;
+    try {
+      const res = await deps.engine.worker.trigger({
+        namespace,
+        function_id: "mem::graph-snapshot-rebuild",
+        payload: { force: true }
+      });
+      workerOk = !(res && typeof res === "object" && res.success === false);
+    } catch {
+      workerOk = false;
+    }
+    if (workerOk) {
+      await clearSnapshotStaleControl(deps?.engine).catch(() => false);
+      return true;
+    }
+    if (!options.noKvFallback) {
+      const fb = await rebuildSnapshotFromKv(deps.engine, options);
+      return Boolean(fb?.success);
+    }
+    return false;
   }
   const fetchImpl = deps?.fetch || options.fetch || globalThis.fetch;
   if (typeof fetchImpl === "function" && deps?.baseUrl) {
     const cleanBase = String(deps.baseUrl).replace(/\/+$/, "");
     const headers = { "Content-Type": "application/json" };
     if (deps.secret) headers.Authorization = `Bearer ${deps.secret}`;
-    const res = await fetchImpl(`${cleanBase}/agentmemory/graph/snapshot-rebuild`, {
-      method: "POST",
-      headers,
-      body: JSON.stringify({})
-    });
-    if (res?.ok) {
-      await clearSnapshotStaleControl(deps?.engine).catch(() => false);
+    let httpOk = false;
+    try {
+      const res = await fetchImpl(`${cleanBase}/agentmemory/graph/snapshot-rebuild`, {
+        method: "POST",
+        headers,
+        body: JSON.stringify({})
+      });
+      if (res?.ok) {
+        const body = typeof res.json === "function" ? await res.json().catch(() => null) : null;
+        httpOk = !body || body.success !== false;
+      }
+    } catch {
+      httpOk = false;
     }
-    return Boolean(res?.ok);
+    if (httpOk) {
+      await clearSnapshotStaleControl(deps?.engine).catch(() => false);
+      return true;
+    }
+    if (deps?.engine && !options.noKvFallback) {
+      const fb = await rebuildSnapshotFromKv(deps.engine, options);
+      return Boolean(fb?.success);
+    }
+    return false;
+  }
+  if (deps?.engine && !options.noKvFallback) {
+    const fb = await rebuildSnapshotFromKv(deps.engine, options);
+    return Boolean(fb?.success);
   }
   return false;
 }

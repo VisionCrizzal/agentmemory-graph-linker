@@ -89,6 +89,7 @@ node "$SCRIPT" --restore --last [--from-archive]
 node "$SCRIPT" --restore "Node Name or gn_id or ge_id" [--from-archive]
 node "$SCRIPT" --graveyard-compact [--days 14] [--dry-run]
 node "$SCRIPT" --reclaim-dead [--dry-run]
+node "$SCRIPT" --rebuild-snapshot [--force-kv] [--quiet] [--json]
 node "$SCRIPT" --delete "Node Name 1" "gn_node_id_2"
 
 # 6. Zero-token linking fallbacks, RAM optimization & log/health recovery
@@ -105,7 +106,7 @@ node "$SCRIPT" --help          # or -h
 ## Architecture & Hardening Highlights (v4.5.4)
 
 1. **Read-Budget Simulator & Safe Page/Global Edge Compaction (`edge-compactor.mjs`)**:
-   - Models the exact `GraphIndexReader` `maxReads: 4096` (`8MB`) read cost across inventory `pageNodes` (passing `overview: false` on `0.9.39+` so snapshot-served top-500 hubs are never misclassified as `GraphIndexReader` budget overflow) and clears `snapshotStale` after snapshot rebuilds. Safely compacts redundant `related_to` (`weight <= 0.45`) hub edges (`page` or `--global` scope) while enforcing `minDegree >= 2` and preserving strong semantic edges (`fixes`, `depends_on`, `imports`, `modifies`, `uses`, `weight >= 0.8`).
+   - Models the exact `GraphIndexReader` `maxReads: 4096` (`8MB`) read cost across inventory `pageNodes` (passing `overview: false` on `0.9.39+` so snapshot-served top-500 hubs are never misclassified as `GraphIndexReader` budget overflow), clears `snapshotStale` after snapshot rebuilds, and automatically falls back to out-of-process `rebuildSnapshotFromKv` (`--rebuild-snapshot`) whenever daemon `mem::graph-snapshot-rebuild` hits its `6000ms` timeout or `25k`-node ceiling. Safely compacts redundant `related_to` (`weight <= 0.45`) hub edges (`page` or `--global` scope) while enforcing `minDegree >= 2` and preserving strong semantic edges (`fixes`, `depends_on`, `imports`, `modifies`, `uses`, `weight >= 0.8`).
 2. **Helium-Safe Semantic Guardrails & Bi-Temporal Edges (`semantic-planner.mjs`)**:
    - `evaluateMergeSafetyGuard` blocks disjoint file basenames (`ChatFeature.java` vs `InboxFeature.java`, `querylog.json` vs `querylog.json.1`, `ITU-2020.icc` vs `ITU-709.icc`, `NSScrubber.h` vs `NSScrubberItemView.h`), conflicting absolute path roots (`conflicting_path_roots_blocked`: `/Users/.../Fonts` vs `/Library/Fonts`, `/System/Library/Fonts` vs `/Library/Fonts`, `~/a/config.json` vs `~/b/config.json`), and attached numeric/version mismatches (`v0.9.36` vs `v0.9.37`, `Python2` vs `Python3`) in both `--suggest-merges` pre-filtering (`--include-noisy` opts back in) and `--merge-plan` execution unless `--force` is set, while still merging equivalent home-path variants (`~/.../graph-linker.mjs` vs `/Users/.../graph-linker.mjs`, `/data/adb/agh/` vs `/data/adb/agh`).
    - Excludes `function`, `file`, and `library` nodes from `plural_singular_safe` (protecting `plistlib.load` vs `plistlib.loads`), enforces `existingOnly: true` in `applyTemporalLinks` unless `--allow-new-nodes` is passed, bounds `aliases <= 10` / `sourceObservationIds <= 24`, cleans composite `mem:graph:membership` keys, and tracks bi-temporal versioning (`tvalid`, `tvalidEnd`, `isLatest: false`, `supersededBy`).

@@ -17,6 +17,7 @@
  *   node graph-linker.mjs --restore "<node_or_edge_id_or_name|--last|--list>" [--from-archive]
  *   node graph-linker.mjs --graveyard-compact [--days 14] [--dry-run] [--quiet|--json]
  *   node graph-linker.mjs --reclaim-dead [--dry-run] [--quiet|--json]
+ *   node graph-linker.mjs --rebuild-snapshot [--force-kv] [--quiet|--json]
  *   node graph-linker.mjs --optimize-ram
  *   node graph-linker.mjs --beautify [--force-view-links] [--quiet|--json]
  *   node graph-linker.mjs --delete "<node_name_or_id>" ["<more_names_or_ids>..."]
@@ -45,7 +46,9 @@ import {
   estimateSubgraphReadCost,
   runBudgetSimulation,
   compactRedundantEdges,
-  clearSnapshotStaleControl
+  clearSnapshotStaleControl,
+  buildGraphSnapshotPayload,
+  rebuildSnapshotFromKv
 } from "./edge-compactor.mjs";
 import {
   findSemanticDuplicateCandidates,
@@ -72,6 +75,7 @@ Usage:
   node graph-linker.mjs --restore "<node_or_edge_id_or_name|--last|--list>" [--from-archive]
   node graph-linker.mjs --graveyard-compact [--days 14] [--dry-run] [--quiet|--json]
   node graph-linker.mjs --reclaim-dead [--dry-run] [--quiet|--json]
+  node graph-linker.mjs --rebuild-snapshot [--force-kv] [--quiet|--json]
   node graph-linker.mjs --optimize-ram
   node graph-linker.mjs --beautify [--force-view-links] [--quiet|--json]
   node graph-linker.mjs --delete "<node_name_or_id>" ["<more_names_or_ids>..."]
@@ -1901,12 +1905,7 @@ async function executeDeduplication(engine, precomputedAudit = null) {
 
   const graveyardWritten = appendToGraveyard(graveyardBatch);
 
-  await engine.worker.trigger({
-    namespace: III_NAMESPACE,
-    function_id: "mem::graph-snapshot-rebuild",
-    payload: { force: true }
-  });
-  await clearSnapshotStaleControl(engine).catch(() => false);
+  await triggerOrFallbackSnapshotRebuild(engine);
 
   return {
     mergedGroupsCount: mergeGroups.length,
@@ -2132,12 +2131,7 @@ async function runRename(args) {
         await engine.kvSet("mem:graph:node-degree", nid, degMap.get(nid) || 0);
       }
 
-      await engine.worker.trigger({
-        namespace: III_NAMESPACE,
-        function_id: "mem::graph-snapshot-rebuild",
-        payload: { force: true }
-      });
-      await clearSnapshotStaleControl(engine).catch(() => false);
+      await triggerOrFallbackSnapshotRebuild(engine);
 
       console.log(
         JSON.stringify(
@@ -2182,12 +2176,7 @@ async function runRename(args) {
     );
     control = next;
 
-    await engine.worker.trigger({
-      namespace: III_NAMESPACE,
-      function_id: "mem::graph-snapshot-rebuild",
-      payload: { force: true }
-    });
-    await clearSnapshotStaleControl(engine).catch(() => false);
+    await triggerOrFallbackSnapshotRebuild(engine);
 
     console.log(
       JSON.stringify(
@@ -2332,12 +2321,7 @@ async function deleteNodesAcross5Layers(engine, targetIds, reason = "manual_dele
     await engine.kvSet("mem:graph:node-degree", nid, degMap.get(nid) || 0);
   }
 
-  await engine.worker.trigger({
-    namespace: III_NAMESPACE,
-    function_id: "mem::graph-snapshot-rebuild",
-    payload: { force: true }
-  });
-  await clearSnapshotStaleControl(engine).catch(() => false);
+  await triggerOrFallbackSnapshotRebuild(engine);
 
   return {
     deletedNodes: matchedNodes.map((n) => ({ id: n.id, name: n.name, type: n.type })),
@@ -2776,13 +2760,8 @@ async function restoreGraveyardEntries(deps = {}, query = "--list", options = {}
       if (typeof deps?.rebuildSnapshot === "function") {
         await deps.rebuildSnapshot(deps.secret).catch(() => {});
         await clearSnapshotStaleControl(engine).catch(() => false);
-      } else if (typeof engine?.worker?.trigger === "function") {
-        await engine.worker.trigger({
-          namespace: III_NAMESPACE,
-          function_id: "mem::graph-snapshot-rebuild",
-          payload: { force: true }
-        });
-        await clearSnapshotStaleControl(engine).catch(() => false);
+      } else {
+        await triggerOrFallbackSnapshotRebuild(engine);
       }
     }
 
@@ -3632,12 +3611,7 @@ async function runOptimizeRam(secret) {
         })
         .catch(() => null);
 
-      await engine.worker.trigger({
-        namespace: III_NAMESPACE,
-        function_id: "mem::graph-snapshot-rebuild",
-        payload: { force: true }
-      });
-      await clearSnapshotStaleControl(engine).catch(() => false);
+      await triggerOrFallbackSnapshotRebuild(engine);
     } finally {
       if (engine?.worker?.shutdown) {
         await engine.worker.shutdown().catch(() => {});
@@ -4025,20 +3999,69 @@ async function applyDirectXmlLinks(secret, entities, relationships, options = {}
   };
 }
 
+async function triggerOrFallbackSnapshotRebuild(engine, options = {}) {
+  if (!engine) return { success: false, error: "engine required" };
+  if (!options.forceKv && typeof engine.worker?.trigger === "function") {
+    try {
+      const res = await engine.worker.trigger({
+        namespace: options.namespace || III_NAMESPACE,
+        function_id: "mem::graph-snapshot-rebuild",
+        payload: { force: true }
+      });
+      if (!(res && typeof res === "object" && res.success === false)) {
+        const snapshotStaleCleared = await clearSnapshotStaleControl(engine).catch(() => false);
+        return {
+          success: true,
+          source: "daemon_worker",
+          snapshotStaleCleared,
+          ...(res && typeof res === "object" ? res : {})
+        };
+      }
+    } catch {
+      // Fall through to chunked KV snapshot rebuild below
+    }
+  }
+  return rebuildSnapshotFromKv(engine, options);
+}
+
 async function rebuildSnapshot(secret, options = {}) {
   const baseUrl = options.baseUrl || BASE_URL;
   const fetchImpl = options.fetchImpl || fetch;
-  const res = await fetchImpl(`${baseUrl}/agentmemory/graph/snapshot-rebuild`, {
-    method: "POST",
-    headers: {
-      Authorization: `Bearer ${secret}`,
-      "Content-Type": "application/json"
-    },
-    body: JSON.stringify({})
-  }).catch(() => null);
-  if ((!res || res.ok) && options.engine) {
-    await clearSnapshotStaleControl(options.engine).catch(() => false);
+  if (!options.forceKv) {
+    let body = null;
+    let httpOk = false;
+    try {
+      const res = await fetchImpl(`${baseUrl}/agentmemory/graph/snapshot-rebuild`, {
+        method: "POST",
+        headers: {
+          Authorization: `Bearer ${secret}`,
+          "Content-Type": "application/json"
+        },
+        body: JSON.stringify({})
+      });
+      if (res?.ok) {
+        body = typeof res.json === "function" ? await res.json().catch(() => null) : null;
+        httpOk = !body || body.success !== false;
+      }
+    } catch {
+      httpOk = false;
+    }
+    if (httpOk) {
+      const snapshotStaleCleared = options.engine
+        ? await clearSnapshotStaleControl(options.engine).catch(() => false)
+        : false;
+      return {
+        success: true,
+        source: "daemon_http",
+        snapshotStaleCleared,
+        ...(body && typeof body === "object" ? body : {})
+      };
+    }
   }
+  if (options.engine && !options.noKvFallback) {
+    return rebuildSnapshotFromKv(options.engine, options);
+  }
+  return { success: false, source: "daemon_http" };
 }
 
 /**
@@ -5268,12 +5291,29 @@ async function runMaintainCycle(deps = {}, options = {}) {
         }
       }
 
-      if (
+      let needSnapshotSync =
         (selfLoops?.removedCount || 0) > 0 &&
         !autoSafeMerges &&
         !beautifyPass1 &&
-        !(compaction?.compactedCount > 0)
-      ) {
+        !(compaction?.compactedCount > 0);
+      if (!needSnapshotSync && typeof engine?.kvGet === "function") {
+        const [snapNow, ctrlNow] = await Promise.all([
+          engine.kvGet("mem:graph:snapshot", "current").catch(() => null),
+          engine.kvGet("mem:graph:retrieval-control", "current").catch(() => null)
+        ]);
+        if (
+          snapNow &&
+          ctrlNow &&
+          (snapNow.dirty ||
+            snapNow.sampleIncomplete ||
+            ctrlNow.snapshotStale ||
+            snapNow.stats?.totalNodes !== ctrlNow.nodes ||
+            snapNow.stats?.totalEdges !== ctrlNow.edges)
+        ) {
+          needSnapshotSync = true;
+        }
+      }
+      if (needSnapshotSync) {
         await rebuildFn(secret);
       }
 
@@ -5721,6 +5761,7 @@ async function main() {
     "--prune",
     "--restore",
     "--reclaim-dead",
+    "--rebuild-snapshot",
     "--graveyard-compact",
     "--optimize-ram",
     "--delete",
@@ -5756,6 +5797,7 @@ async function main() {
     "--clean-self-loops",
     "--restore",
     "--reclaim-dead",
+    "--rebuild-snapshot",
     "--graveyard-compact",
     "--simulate-budget",
     "--compact-edges",
@@ -5867,6 +5909,28 @@ async function main() {
         process.exit(1);
       }
       process.exit(0);
+    }
+
+    if (mode === "--rebuild-snapshot") {
+      const forceKv = args.includes("--force-kv");
+      const engine = await createGraphKvEngine("graph-linker-rebuild-snapshot");
+      try {
+        const result = await rebuildSnapshot(secret, { engine, forceKv });
+        emitJsonOutput(
+          {
+            status: result?.success ? "rebuilt" : "failed",
+            version: VERSION,
+            ...result
+          },
+          minifyOutput
+        );
+        restoreConsole();
+        process.exit(result?.success ? 0 : 1);
+      } finally {
+        if (engine?.worker?.shutdown) {
+          await engine.worker.shutdown().catch(() => {});
+        }
+      }
     }
 
     if (mode === "--verify-json") {
@@ -6568,7 +6632,10 @@ export {
   runBeautify,
   applyDirectXmlLinks,
   rebuildSnapshot,
+  triggerOrFallbackSnapshotRebuild,
   clearSnapshotStaleControl,
+  buildGraphSnapshotPayload,
+  rebuildSnapshotFromKv,
   parseFlagNumber,
   parseFlagString,
   findPositionalPayloadArg,

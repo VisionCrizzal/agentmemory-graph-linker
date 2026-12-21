@@ -111,6 +111,7 @@ node "$SCRIPT" --restore --last [--from-archive]
 node "$SCRIPT" --restore "Tên Node hoặc gn_id hoặc ge_id" [--from-archive]
 node "$SCRIPT" --graveyard-compact [--days 14] [--dry-run]
 node "$SCRIPT" --reclaim-dead [--dry-run]
+node "$SCRIPT" --rebuild-snapshot [--force-kv] [--quiet] [--json]
 node "$SCRIPT" --delete "Tên Node 1" "gn_id_2"
 
 # 5. Fallback liên kết 0 token, tối ưu RAM & bảo trì hệ thống/log
@@ -132,8 +133,8 @@ node "$SCRIPT" --verify-json --strict
 ## 📋 Changelog (Lịch sử phiên bản)
 
 - **v4.5.4 (2026-12-21)**:
-  - **Tương thích `@agentmemory/agentmemory@0.9.39` (Tổng quan Top-500 Snapshot & Dọn cờ `snapshotStale`)**: Cập nhật `queryGraph`, `resolveGraphInputs`, `runVerifyJson`, `runMaintainCycle` và `buildSemanticLinkBatch` để đo ngân sách `GraphIndexReader` trên trang inventory (`overview: false`) thay vì nhầm sang 500 hub `fromSnapshot: true` của `0.9.39` (tránh fail `--strict` oan và tránh cắt nhầm cạnh hub), bổ sung trường `fromSnapshot`/`snapshotStale`/`budgetSource`, và thêm `clearSnapshotStaleControl` xóa `snapshotStale` ngay sau khi rebuild snapshot.
-  - **Cập nhật mẫu vá `dist` cho `0.9.39` (`applyDistContentPatches`)**: Mở rộng `maxReads4096` vá luôn `const budget = { maxReads: 2048, ... }` và `createGraphIndexReader(kv, ...)` lên `4096` / `8 MiB`; cập nhật mẫu `event::session::stopped` giữ nguyên `await nameSession(kv, data.sessionId);`; nâng `VERSION` / `PLANNER_VERSION` lên `"4.5.4"` (`51/51` unit test pass).
+  - **Tương thích `@agentmemory/agentmemory@0.9.39` (Tổng quan Top-500 Snapshot, Dọn cờ `snapshotStale` & Fallback `--rebuild-snapshot`)**: Cập nhật `queryGraph`, `resolveGraphInputs`, `runVerifyJson`, `runMaintainCycle` và `buildSemanticLinkBatch` để đo ngân sách `GraphIndexReader` trên trang inventory (`overview: false`) thay vì nhầm sang 500 hub `fromSnapshot: true` của `0.9.39`; bổ sung `clearSnapshotStaleControl` và cơ chế dự phòng `rebuildSnapshotFromKv` (`--rebuild-snapshot`) chạy ngoài daemon mỗi khi `mem::graph-snapshot-rebuild` vượt ngưỡng timeout `6000ms` hoặc trần `25.000` node, giúp giao diện luôn hiển thị đúng Top 500 kết nối (`fromSnapshot: true`).
+  - **Cập nhật mẫu vá `dist` cho `0.9.39` (`applyDistContentPatches`)**: Mở rộng `maxReads4096` vá luôn `const budget = { maxReads: 2048, ... }` và `createGraphIndexReader(kv, ...)` lên `4096` / `8 MiB`; cập nhật mẫu `event::session::stopped` giữ nguyên `await nameSession(kv, data.sessionId);`; nâng `VERSION` / `PLANNER_VERSION` lên `"4.5.4"` (`52/52` unit test pass).
 - **v4.5.3 (2026-12-19)**:
   - **Sửa gốc `runBeautify` chống bịa cạnh `uses` `w=0.9` & `pickAnchorForIsolatedNode` (`graph-linker.mjs`)**: Ngừng ép nối các node `viewOnlyUnlinked` (`globalDeg >= 1`) mặc định (`--force-view-links` nếu muốn bật lại), chỉ nối node cô lập thật (`globalDeg === 0`) theo 3 mức ưu tiên (chung `observation` `related_to` `w=0.4` -> trùng từ khóa cùng domain `related_to` `w=0.35` -> anchor domain `related_to` `w=0.35`), không rebuild snapshot thừa khi không có thay đổi.
   - **Tự động dọn Self-Loop (`--clean-self-loops`) & Kiểm định trung thực (`--verify-json [--strict]`)**: Bổ sung `removeSelfLoopEdges` (sao lưu vào Cold Graveyard với `reason: "self_loop_removed"`, chạy tự động sau `--dedup` trong `--maintain`), tách `trulyIsolatedViewCount` với `viewOnlyUnlinkedCount` kèm `selfLoopCount` trong `evaluateVerifyInvariants`/`runVerifyJson`, bỏ `beautify` thừa trong `--maintain` khi `globalDeg0Count === 0`, và nâng `VERSION` / `PLANNER_VERSION` lên `"4.5.3"` (`48/48` unit test pass).

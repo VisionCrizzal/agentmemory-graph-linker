@@ -111,6 +111,7 @@ node "$SCRIPT" --restore --last [--from-archive]
 node "$SCRIPT" --restore "Node Name or gn_id or ge_id" [--from-archive]
 node "$SCRIPT" --graveyard-compact [--days 14] [--dry-run]
 node "$SCRIPT" --reclaim-dead [--dry-run]
+node "$SCRIPT" --rebuild-snapshot [--force-kv] [--quiet] [--json]
 node "$SCRIPT" --delete "Node Name 1" "gn_id_2"
 
 # 5. Zero-token linking fallback, RAM optimization & health/log recovery
@@ -132,8 +133,8 @@ node "$SCRIPT" --verify-json --strict
 ## 📋 Changelog
 
 - **v4.5.4 (2026-12-21)**:
-  - **`@agentmemory/agentmemory@0.9.39` Snapshot-Overview Budget Safety & `snapshotStale` Clearing**: Updated `queryGraph`, `resolveGraphInputs`, `runVerifyJson`, `runMaintainCycle`, and `buildSemanticLinkBatch` to evaluate `GraphIndexReader` read budgets on `{ overview: false }` inventory pages rather than `0.9.39`'s `fromSnapshot: true` top-500 hubs, added `fromSnapshot`/`snapshotStale`/`budgetSource` reporting, and added `clearSnapshotStaleControl` after snapshot rebuilds so ranked top-500 previews stay active immediately after maintenance.
-  - **Updated `0.9.39` Dist Patch Anchors (`applyDistContentPatches`)**: Patched `0.9.39`'s `const budget = { maxReads: 2048, ... }` and `createGraphIndexReader(kv, ...)` to `4096` / `8 MiB`, updated `event::session::stopped` watermark/lock patching while preserving `await nameSession(kv, data.sessionId);`, and bumped `VERSION` / `PLANNER_VERSION` to `"4.5.4"` (`51/51` unit tests passing).
+  - **`@agentmemory/agentmemory@0.9.39` Snapshot-Overview Budget Safety, `snapshotStale` Clearing & `--rebuild-snapshot` Fallback**: Updated `queryGraph`, `resolveGraphInputs`, `runVerifyJson`, `runMaintainCycle`, and `buildSemanticLinkBatch` to evaluate `GraphIndexReader` read budgets on `{ overview: false }` inventory pages rather than `0.9.39`'s `fromSnapshot: true` top-500 hubs; added `clearSnapshotStaleControl` and out-of-process chunked `rebuildSnapshotFromKv` (`--rebuild-snapshot`) fallback whenever daemon `mem::graph-snapshot-rebuild` fails its `6000ms` enumeration timeout or `25k`-node ceiling, ensuring clean ranked top-500 previews (`fromSnapshot: true`) immediately after maintenance.
+  - **Updated `0.9.39` Dist Patch Anchors (`applyDistContentPatches`)**: Patched `0.9.39`'s `const budget = { maxReads: 2048, ... }` and `createGraphIndexReader(kv, ...)` to `4096` / `8 MiB`, updated `event::session::stopped` watermark/lock patching while preserving `await nameSession(kv, data.sessionId);`, and bumped `VERSION` / `PLANNER_VERSION` to `"4.5.4"` (`52/52` unit tests passing).
 - **v4.5.3 (2026-12-19)**:
   - **Zero-Fabrication `runBeautify` & `pickAnchorForIsolatedNode` (`graph-linker.mjs`)**: Stopped `runBeautify` from force-linking `viewOnlyUnlinked` (`globalDeg >= 1`) nodes via round-robin `uses` `w=0.9` edges by default (`--force-view-links` opts back in), linking ONLY `globalDeg === 0` nodes via shared observation -> same-domain token overlap -> domain anchor fallback with `related_to` (`w=0.35–0.4`).
   - **Self-Loop Cleanup (`--clean-self-loops`) & Honest `--verify-json` Gates**: Added `removeSelfLoopEdges` (archived to Cold Graveyard as `self_loop_removed`, wired inside `--maintain` after `--dedup`), separated `trulyIsolatedViewCount` from `viewOnlyUnlinkedCount` + added `selfLoopCount` in `evaluateVerifyInvariants`/`runVerifyJson`, skipped unnecessary `beautify` sweeps in `--maintain` when `globalDeg0Count === 0`, and bumped `VERSION` / `PLANNER_VERSION` to `"4.5.3"` (`48/48` unit tests passing).
