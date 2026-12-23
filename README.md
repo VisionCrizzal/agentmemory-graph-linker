@@ -1,4 +1,4 @@
-# AgentMemory Knowledge Graph Linker, Semantic Planner, Edge Compactor & Smart AI Router (v4.5.5)
+# AgentMemory Knowledge Graph Linker, Semantic Planner, Edge Compactor & Smart AI Router (v4.5.6)
 
 [![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](./LICENSE)
 [![Companion for AgentMemory](https://img.shields.io/badge/Companion%20For-rohitg00%2Fagentmemory-blue.svg)](https://github.com/rohitg00/agentmemory)
@@ -10,15 +10,15 @@
 > This toolkit is a companion skill built specifically for **[AgentMemory (`rohitg00/agentmemory`)](https://github.com/rohitg00/agentmemory)**.
 > It interacts directly with the `@agentmemory/agentmemory` daemon (`0.9.35–0.9.40`, `iii 0.25.1`), WebSocket (`ws://127.0.0.1:49134`), and Knowledge Graph (`http://localhost:3113/#graph`). You must have [AgentMemory](https://github.com/rohitg00/agentmemory) installed and running to use it.
 
-A **Hybrid Neuro-Symbolic Antigravity Skill (`agentmemory-graph-linker` v4.5.5)** and **Task-Aware Smart AI Router (v4.4)** engineered for **Gemini Helium & Gemini 4 Hydrogen** and `@agentmemory/agentmemory@0.9.35–0.9.40` (compact 64-shard `schema: 5` + full `schema: 2/3/4` backward compatibility). Combines a one-command closed-loop **`--maintain`** cycle (`--dedup -> --clean-self-loops -> --auto-safe -> isolated-only --beautify`), `0.9.40` `mem:graph:coverage` & `selfLinksExcluded` support + `0.9.39` `fromSnapshot` vs. `overview: false` budget separation + `snapshotStale` clearing, hard symbolic merge/link safety guardrails (`evaluateMergeSafetyGuard`, existing-endpoint enforcement, `function`/`file`/`library` plural exclusion), zero-fabrication `runBeautify` (`related_to` `w=0.35–0.4`), `viewOnlyUnlinked`-aware `--verify-json --strict`, zero-token structural audits, page/global read-budget simulation (`maxReads: 4096`), compact noise-filtered synonym/link extraction, safe edge compaction (`edge-compactor.mjs`), zero-tombstone 64-shard reclamation (`--reclaim-dead`), and gzipped Cold Graveyard rotation & restore.
+A **Hybrid Neuro-Symbolic Antigravity Skill (`agentmemory-graph-linker` v4.5.6)** and **Task-Aware Smart AI Router (v4.4)** engineered for **Gemini Helium & Gemini 4 Hydrogen** and `@agentmemory/agentmemory@0.9.35–0.9.40` (compact 64-shard `schema: 5` + full `schema: 2/3/4` backward compatibility). Combines a one-command closed-loop **`--maintain`** cycle (`--dedup -> --clean-self-loops -> --auto-safe -> isolated-only --beautify`) hardened with 3-layer concurrent-writer immunity (`extractBatch`/`extractAll` lock guard, quiescence/inventory-drift preflight, and optimistic `revision` conflict fail-fast), `0.9.40` `mem:graph:coverage` & `selfLinksExcluded` support + `0.9.39` `fromSnapshot` vs. `overview: false` budget separation + `snapshotStale` clearing, hard symbolic merge/link safety guardrails (`evaluateMergeSafetyGuard`, existing-endpoint enforcement, `function`/`file`/`library` plural exclusion), zero-fabrication `runBeautify` (`related_to` `w=0.35–0.4`), `viewOnlyUnlinked`-aware `--verify-json --strict`, zero-token structural audits, page/global read-budget simulation (`maxReads: 4096`), compact noise-filtered synonym/link extraction, safe edge compaction (`edge-compactor.mjs`), zero-tombstone 64-shard reclamation (`--reclaim-dead`), and gzipped Cold Graveyard rotation & restore.
 
 ---
 
-## ✨ Key Features (v4.5.5)
+## ✨ Key Features (v4.5.6)
 
 1. **One-Command Closed-Loop Maintenance (`--maintain`) & Accurate Verification Gate (`--verify-json [--strict]`)**:
-   - `--maintain [--dry-run] [--compact-graveyard --graveyard-days N] [--target-reads 3750] [--force-view-links] [--full]` runs a lock-protected workflow: dist patches -> temporary lock -> `--dedup` -> `--clean-self-loops` (`removeSelfLoopEdges`) -> `--auto-safe` merges -> selective `runBeautify` (only for `globalDeg === 0` unless `--force-view-links`) -> conditional `--compact-edges` -> `--reclaim-dead` -> optional `--graveyard-compact` -> guaranteed lock release in `finally` -> `--verify-json --strict`.
-   - `--verify-json [--strict]` separates `trulyIsolatedViewCount` (`globalDeg === 0`) from `viewOnlyUnlinkedCount`, checks `selfLoopCount === 0`, separates `fromSnapshot: true` top-500 overviews from `overview: false` inventory read-budget checks, outputs structured JSON (`status: "verified" | "failed"`, `version: "4.5.5"`), and exits `0` iff `trulyIsolatedViewCount === 0 && globalDeg0Count === 0 && selfLoopCount === 0 && incompleteRecords === 0 && auditReducible === 0 && (!strict || !budgetExhausted)`.
+   - `--maintain [--dry-run] [--compact-graveyard --graveyard-days N] [--target-reads 3750] [--force-view-links] [--full]` runs a lock-protected workflow: dist patches -> temporary lock -> quiescence & inventory-drift preflight (`waitForGraphIndexQuiescence`) -> `--dedup` -> `--clean-self-loops` (`removeSelfLoopEdges`) -> `--auto-safe` merges -> selective `runBeautify` (only for `globalDeg === 0` unless `--force-view-links`) -> conditional `--compact-edges` -> `--reclaim-dead` -> optional `--graveyard-compact` -> guaranteed lock release in `finally` -> `--verify-json --strict`.
+   - `--verify-json [--strict]` separates `trulyIsolatedViewCount` (`globalDeg === 0`) from `viewOnlyUnlinkedCount`, checks `selfLoopCount === 0`, separates `fromSnapshot: true` top-500 overviews from `overview: false` inventory read-budget checks, outputs structured JSON (`status: "verified" | "failed"`, `version: "4.5.6"`), and exits `0` iff `trulyIsolatedViewCount === 0 && globalDeg0Count === 0 && selfLoopCount === 0 && incompleteRecords === 0 && auditReducible === 0 && (!strict || !budgetExhausted)`.
 2. **Read-Budget Simulator & Page/Global Safe Edge Compaction (`--simulate-budget` & `--compact-edges`)**:
    - Models the `GraphIndexReader` `maxReads: 4096` (`8MB`) read cost across top-500 `pageNodes`, and adds `--global` to simulate or safely compact redundant low-weight `related_to` (`weight <= 0.45`) edges across historical hubs into `graveyard.jsonl` (`estimatedKvRecordsFreed`, dry-run by default; pass `--apply` to execute).
    - Strictly enforces `minDegree >= 2` so compaction never orphans nodes and preserves strong semantic edges (`fixes`, `depends_on`, `imports`, `modifies`, `uses`, or `weight >= 0.8`).
@@ -34,7 +34,7 @@ A **Hybrid Neuro-Symbolic Antigravity Skill (`agentmemory-graph-linker` v4.5.5)*
    - Routes `<observation>` / `any` requests through a fast, high-quota chain (`gemini-3.1-flash-lite-preview`, `gemini-flash-lite-latest`, `openai/gpt-oss-20b`, `gemma-4-26b-a4b-it`, `gemma-4-31b-it`, ...) and `<summary>` / `<entities>` / `<temporal_graph>` requests through an accuracy-first chain (`gemini-4-hydrogen`, `gemini-3-flash-preview`, `gemini-3.8-flash`, `gemini-flash-latest`, `openai/gpt-oss-120b`, ...).
    - Enforces a per-target `8,500`-char prompt cap on Groq tiers (`413` prevention), smart cooldowns (`413 -> 0ms`, `404 -> 30m`, `400 tool_use_failed -> 15s`, `429 PerDay / 400 -> 10m`, `499 -> 15s`, default `45s`), `<temporal_graph>` + self-closing `<relationships/>` handling, and dual-path `maintenance.lock` detection.
 6. **Dist Self-Patches, RAM Optimization & OTel-Filtered Log Healing (`--optimize-ram`, `--heal`, `--logs`)**:
-   - `applyDistContentPatches` patches 10 runtime anchors: `maxReads: 4096`, `parseAttrs` & `parseTemporalGraphXml` XML decoding, `MAX_HEURISTIC_EDGES_PER_OBS = 4`, `mem::graph-extract` `obsIds.slice(-32)` audit cap, and dual-path `maintenance.lock` guards in `mem::graph-extract` and `event::session::stopped`.
+   - `applyDistContentPatches` patches 11 runtime anchors: `maxReads: 4096`, `parseAttrs` & `parseTemporalGraphXml` XML decoding, `MAX_HEURISTIC_EDGES_PER_OBS = 4`, `mem::graph-extract` `obsIds.slice(-32)` audit cap, dual-path `maintenance.lock` guards in `mem::graph-extract` and `event::session::stopped`, and mid-flight `extractBatch` / `extractAll` `maintenance.lock` guards (preventing concurrent daemon writes during maintenance).
    - `--logs` / `--heal` strips `engine.log` OTel spam lines via cursor (`~/.agentmemory/.log-heal-cursor.json`) and flags `payload_too_large`, `404`, and `413` router errors.
 
 ---
@@ -46,15 +46,15 @@ agentmemory-graph-linker/
 ├── LICENSE                                        # MIT License
 ├── README.md                                      # English Documentation (Default)
 ├── README-VN.md                                   # Vietnamese Documentation (Tiếng Việt)
-├── install.sh                                     # Automated v4.5.5 installer & system patcher (--no-restart supported)
+├── install.sh                                     # Automated v4.5.6 installer & system patcher (--no-restart supported)
 ├── skill/
 │   └── agentmemory-graph-linker/
-│       ├── SKILL.md                               # 2-Rail Helium & Hydrogen Hybrid Neuro-Symbolic skill (v4.5.5)
+│       ├── SKILL.md                               # 2-Rail Helium & Hydrogen Hybrid Neuro-Symbolic skill (v4.5.6)
 │       ├── REFERENCE.md                           # Budget math, 5-layer KV, schema 5/3/2, guardrails & changelog
 │       └── scripts/
-│           ├── graph-linker.mjs                   # Executable CLI, --maintain cycle, --clean-self-loops & verify gate (v4.5.5)
+│           ├── graph-linker.mjs                   # Executable CLI, --maintain cycle, --clean-self-loops & verify gate (v4.5.6)
 │           ├── edge-compactor.mjs                 # Read-budget simulator & page/global safe edge compactor
-│           └── semantic-planner.mjs               # Guarded synonym scoring, alias merging & bi-temporal links (v4.5.5)
+│           └── semantic-planner.mjs               # Guarded synonym scoring, alias merging & bi-temporal links (v4.5.6)
 ├── router/
 │   ├── smart-router.mjs                           # 12-Tier Task-Aware Smart AI Router v4.4 (reads ~/.agentmemory/.env)
 │   └── com.agentmemory.smartrouter.plist.example  # macOS LaunchAgent template
@@ -132,6 +132,8 @@ node "$SCRIPT" --verify-json --strict
 
 ## 📋 Changelog
 
+- **v4.5.6 (2026-12-24)**:
+  - **3-Layer Concurrent-Writer Immunity & Index-Rebuild Guardrail**: Added dist patch #11 (`extractBatchLockGuard`) guarding `0.9.40+` `extractAll` batch loop and `extractBatch` pre-`persistGraphDelta` against `maintenance.lock` (covering both `mem::graph-extract` and `mem::graph-build` without falsely marking `mem:graph:coverage`), added `waitForGraphIndexQuiescence` (3 stable clean `retrieval-control` polls + `nodes`/`edges` inventory-count drift preflight) before `--maintain`, `--dedup`, `--compact-edges --apply`, `--merge-plan`, and `--apply-and-compact`, enforced `assertControlUnchanged` (`GraphIndexConflictError`) inside `createApplyRetrievalRecord`, `removeSelfLoopEdges`, and `compactRedundantEdges` to prevent stale `retrieval-control` overwrites, added `SKILL.md` Guardrail Rule #5 forbidding unapproved `graph-index migrate` rebuilds, and bumped `VERSION` / `PLANNER_VERSION` to `"4.5.6"`.
 - **v4.5.5 (2026-12-24)**:
   - **`@agentmemory/agentmemory@0.9.40` Dist Patch Anchors, `mem:graph:coverage` & `selfLinksExcluded`**: Updated 5 `applyDistContentPatches` anchors for `0.9.40` (`parseTemporalGraphXml` `answerText` wrapper, `mem::graph-extract` `{ observations | sessionId }` lock guard, `extractBatch` `llmPass` orphan filter, `counts.nodes`/`counts.edges` audit cap, and `event::session::stopped` lock wrapper honoring native `mem:graph:coverage` and preserving `await nameSession`), added `mem:graph:coverage` to `GRAPH_SCOPES` / `isGraphScope`, set `selfLinksExcluded: true` on `buildGraphSnapshotPayload`, and bumped `VERSION` / `PLANNER_VERSION` to `"4.5.5"` (`53/53` unit tests passing).
 - **v4.5.4 (2026-12-21)**:

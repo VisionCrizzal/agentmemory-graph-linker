@@ -1130,7 +1130,23 @@ export async function compactRedundantEdges(
     );
   }
 
-  // 5. Persist final retrieval-control state & trigger snapshot rebuild
+  // 5. Persist final retrieval-control state (guarding against concurrent daemon writes) & trigger snapshot rebuild
+  const liveEnd = await engine.kvGet("mem:graph:retrieval-control", "current").catch(() => null);
+  if (
+    liveEnd &&
+    typeof liveEnd === "object" &&
+    ((typeof liveEnd.status === "string" && liveEnd.status !== "ready") ||
+      liveEnd.pending ||
+      liveEnd.batchPending ||
+      (control?.buildId && liveEnd.buildId && liveEnd.buildId !== control.buildId) ||
+      (Number.isFinite(control?.revision) &&
+        Number.isFinite(liveEnd.revision) &&
+        liveEnd.revision !== control.revision))
+  ) {
+    throw new Error(
+      `concurrent_graph_index_mutation (compactRedundantEdges_final): expected revision ${control?.revision}, found ${liveEnd.revision} (status=${liveEnd.status})`
+    );
+  }
   await engine.kvSet("mem:graph:retrieval-control", "current", control);
   let snapshotRebuilt = false;
   let snapshotRebuildError = null;

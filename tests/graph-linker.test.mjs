@@ -44,6 +44,9 @@ import {
   restoreGraveyardEntries,
   reclaimDeadRetrievalAndOrphanKeys,
   createApplyRetrievalRecord,
+  GraphIndexConflictError,
+  assertControlUnchanged,
+  waitForGraphIndexQuiescence,
   listGraveyardArchivePaths,
   evaluateVerifyInvariants,
   runVerifyJson,
@@ -172,8 +175,8 @@ test("classifyNodeDomain and determineSemanticRelation classify domains and rela
   );
 });
 
-test("evaluateVerifyInvariants and runVerifyJson enforce non-destructive v4.5.5 verification gates", async () => {
-  assert.equal(VERSION, "4.5.5");
+test("evaluateVerifyInvariants and runVerifyJson enforce non-destructive v4.5.6 verification gates", async () => {
+  assert.equal(VERSION, "4.5.6");
   // Backward-compatible fallback when budgetExhausted is omitted
   assert.equal(
     evaluateVerifyInvariants(
@@ -342,7 +345,7 @@ test("evaluateVerifyInvariants and runVerifyJson enforce non-destructive v4.5.5 
     );
 
     assert.equal(report.status, "verified");
-    assert.equal(report.version, "4.5.5");
+    assert.equal(report.version, "4.5.6");
     assert.equal(report.invariants.unlinkedCount, 0);
     assert.equal(report.invariants.trulyIsolatedViewCount, 0);
     assert.equal(report.invariants.viewOnlyUnlinkedCount, 0);
@@ -382,7 +385,7 @@ test("evaluateVerifyInvariants and runVerifyJson enforce non-destructive v4.5.5 
   assert.equal(schema3Report.invariants.singleScopeBytes, 524288);
 });
 
-test("CLI --help prints v4.5.5 usage and unknown flags exit non-zero without touching live DB", async () => {
+test("CLI --help prints v4.5.6 usage and unknown flags exit non-zero without touching live DB", async () => {
   const isolatedDataDir = path.join(os.tmpdir(), `agm-isolated-${process.pid}`);
   const isolatedEnv = {
     ...process.env,
@@ -393,7 +396,7 @@ test("CLI --help prints v4.5.5 usage and unknown flags exit non-zero without tou
   const { stdout } = await execFileAsync(process.execPath, [GRAPH_LINKER_PATH, "--help"], {
     env: isolatedEnv
   });
-  assert.match(stdout, /AgentMemory Graph Linker v4\.5\.5/);
+  assert.match(stdout, /AgentMemory Graph Linker v4\.5\.6/);
   assert.match(stdout, /--maintain/);
   assert.match(stdout, /--force-view-links/);
   assert.match(stdout, /--clean-self-loops/);
@@ -420,7 +423,7 @@ test("CLI --help prints v4.5.5 usage and unknown flags exit non-zero without tou
     (err) => {
       assert.notEqual(err.code, 0);
       assert.match(err.stderr, /Unknown flag: --not-a-valid-flag/);
-      assert.match(err.stderr, /AgentMemory Graph Linker v4\.5\.5/);
+      assert.match(err.stderr, /AgentMemory Graph Linker v4\.5\.6/);
       return true;
     }
   );
@@ -501,6 +504,10 @@ test("v4.3 applyDistContentPatches patches all 10 0.9.33 anchors, upgrades v4.1 
   const first = applyDistContentPatches(rawDistSnippet);
   assert.equal(first.changed, true);
   for (const [k, st] of Object.entries(first.filePatches)) {
+    if (k === "extractBatchLockGuard") {
+      assert.equal(st, "pattern_not_found", "extractBatchLockGuard is 0.9.40+ only");
+      continue;
+    }
     assert.notEqual(st, "pattern_not_found", `expected patch ${k} to match`);
     assert.notEqual(st, "already_patched", `expected fresh patch on ${k}`);
   }
@@ -512,6 +519,7 @@ test("v4.3 applyDistContentPatches patches all 10 0.9.33 anchors, upgrades v4.1 
   const second = applyDistContentPatches(first.content);
   assert.equal(second.changed, false);
   for (const [k, st] of Object.entries(second.filePatches)) {
+    if (k === "extractBatchLockGuard") continue;
     assert.equal(st, "already_patched", `expected idempotent status on ${k}`);
   }
 
@@ -1488,7 +1496,7 @@ test("v4.5.3 runMaintainCycle supports zero-mutation dry-run, closed-loop mainte
       graveyardDays: 1
     });
     assert.equal(dryReport.status, "dry_run");
-    assert.equal(dryReport.version, "4.5.5");
+    assert.equal(dryReport.version, "4.5.6");
     assert.equal(dryReport.dryRun, true);
     assert.equal(dryReport.forceViewLinks, false);
     assert.equal(dryReport.selfLoopsFound, 2);
@@ -1583,7 +1591,7 @@ test("v4.5.3 runMaintainCycle supports zero-mutation dry-run, closed-loop mainte
       targetMaxReads: 3750
     });
     assert.equal(liveReport.status, "maintained");
-    assert.equal(liveReport.version, "4.5.5");
+    assert.equal(liveReport.version, "4.5.6");
     assert.equal(liveReport.forceViewLinks, false);
     assert.equal(liveReport.lockReleased, true);
     assert.equal(liveReport.steps.selfLoops.status, "clean");
@@ -1834,7 +1842,7 @@ test("v4.5.3 pickAnchorForIsolatedNode and runBeautify skip viewOnlyUnlinked by 
     },
     rebuildSnapshotFn: async () => { rebuildCalls += 1; }
   });
-  assert.equal(noOpReport.version, "4.5.5");
+  assert.equal(noOpReport.version, "4.5.6");
   assert.equal(noOpReport.forceViewLinks, false);
   assert.equal(noOpReport.trulyIsolatedViewCount, 0);
   assert.equal(noOpReport.viewOnlyUnlinkedCount, 1);
@@ -2131,4 +2139,224 @@ test("v4.5.5 applyDistContentPatches patches all 5 updated 0.9.40 anchors, prese
   assert.equal(pass2.filePatches.llmNoOrphans, "already_patched");
   assert.equal(pass2.filePatches.graphExtractAuditCap, "already_patched");
   assert.equal(pass2.filePatches.sessionStoppedWatermark, "already_patched");
+});
+
+test("v4.5.6 applyDistContentPatches patches mid-flight extractBatch/extractAll lock guards (patch #11), leaves import untouched, and is idempotent", () => {
+  const raw0940Batch = [
+    "async function extractBatch(kv, observations, prompt, hardDeadline) {",
+    "\t\tconst { newNodeCount, newEdgeCount } = await persistGraphDelta(kv, nodes, edges);",
+    "}",
+    "async function extractAll(kv, observations, options, onStored) {",
+    "\t\tfor (const batch of batches) {",
+    "\t\t\tif ((done > 0 || mayStopFirst) && deadline !== void 0 && Date.now() >= deadline) break;",
+    "\t\t\ttry {",
+    "\t\t\t\tconst result = await extractBatch(kv, batch.observations, batch.prompt, hardDeadline);",
+    "\t\t\t\tawait onStored?.(batch.observations, result.outcome);",
+    "\t\t\t} catch (err) { break; }",
+    "\t\t}",
+    "}",
+    "async function importGraphify(kv, parsed) {",
+    "\t\t\tconst { newNodeCount, newEdgeCount } = await persistGraphDelta(kv, parsed.nodes, parsed.edges);",
+    "}"
+  ].join("\n");
+
+  const pass1 = applyDistContentPatches(raw0940Batch);
+  assert.equal(pass1.changed, true);
+  assert.equal(pass1.filePatches.extractBatchLockGuard, "patched_extract_batch_lock_guard");
+  assert.ok(pass1.content.includes('outcome: "maintenance_locked"'));
+  assert.ok(pass1.content.includes("isDirectXmlPersist"));
+  assert.ok(pass1.content.includes("isDirectXmlLoop"));
+  assert.ok(pass1.content.includes('if (result.outcome === "maintenance_locked") break;'));
+  assert.ok(
+    pass1.content.includes(
+      "const { newNodeCount, newEdgeCount } = await persistGraphDelta(kv, parsed.nodes, parsed.edges);"
+    ),
+    "graphify import persistGraphDelta call must stay untouched"
+  );
+
+  const pass2 = applyDistContentPatches(pass1.content);
+  assert.equal(pass2.changed, false);
+  assert.equal(pass2.filePatches.extractBatchLockGuard, "already_patched");
+});
+
+test("v4.5.6 createApplyRetrievalRecord enforces optimistic concurrency and aborts before clobbering concurrent daemon writes", async () => {
+  const shardStores = new Map();
+  const ctrlStore = new Map();
+  let writes = 0;
+
+  const baseCtrl = {
+    buildId: "b_s5_occ",
+    schema: 5,
+    status: "ready",
+    revision: 10,
+    nodes: 1,
+    edges: 0,
+    historyEdges: 0,
+    incompleteRecords: 0,
+    nodesByType: { concept: 1 },
+    edgesByType: {}
+  };
+  ctrlStore.set("current", structuredClone(baseCtrl));
+
+  const apply = createApplyRetrievalRecord({
+    kvGet: async (bucket, key) => {
+      if (bucket === "mem:graph:retrieval-control") return ctrlStore.get(key) ?? null;
+      return shardStores.get(bucket)?.get(key) ?? null;
+    },
+    kvSet: async (bucket, key, val) => {
+      writes += 1;
+      if (bucket === "mem:graph:retrieval-control") {
+        ctrlStore.set(key, structuredClone(val));
+        return;
+      }
+      if (!shardStores.has(bucket)) shardStores.set(bucket, new Map());
+      shardStores.get(bucket).set(key, structuredClone(val));
+    },
+    kvDelete: async (bucket, key) => {
+      writes += 1;
+      if (bucket === "mem:graph:retrieval-control") ctrlStore.delete(key);
+      else shardStores.get(bucket)?.delete(key);
+    }
+  });
+
+  // Simulate daemon bumping revision mid-maintenance
+  ctrlStore.set("current", { ...baseCtrl, revision: 11, nodes: 2 });
+  await assert.rejects(
+    apply(baseCtrl, "node", "gn_race", {
+      id: "gn_race",
+      type: "concept",
+      name: "RaceNode",
+      properties: {},
+      sourceObservationIds: [],
+      createdAt: "2026-12-24T00:00:00Z"
+    }),
+    (err) => err instanceof GraphIndexConflictError && err.code === "concurrent_graph_index_mutation"
+  );
+  assert.equal(writes, 0, "must abort before any shard or control writes on revision conflict");
+  assert.equal(ctrlStore.get("current").revision, 11, "daemon revision must remain un-clobbered");
+
+  // Pending / batchPending / paused / buildId mismatch all fail fast
+  assert.throws(
+    () => assertControlUnchanged(baseCtrl, { ...baseCtrl, pending: { kind: "node", id: "n1" } }),
+    /concurrent_graph_index_mutation/
+  );
+  assert.throws(
+    () => assertControlUnchanged(baseCtrl, { ...baseCtrl, batchPending: true }),
+    /concurrent_graph_index_mutation/
+  );
+  assert.throws(
+    () => assertControlUnchanged(baseCtrl, { ...baseCtrl, status: "paused" }),
+    /concurrent_graph_index_mutation/
+  );
+  assert.throws(
+    () => assertControlUnchanged(baseCtrl, { ...baseCtrl, buildId: "other_build" }),
+    /concurrent_graph_index_mutation/
+  );
+});
+
+test("v4.5.6 waitForGraphIndexQuiescence waits for stability, detects inventory drift, and releases lock on failure in runMaintainCycle", async () => {
+  const buildCtrl = {
+    buildId: "b_s5_quiet",
+    schema: 5,
+    status: "ready",
+    revision: 42,
+    nodes: 100,
+    edges: 250
+  };
+  const nKey = rootKey(buildCtrl, token("nodes", "", 5));
+  const eKey = rootKey(buildCtrl, token("edges", "", 5));
+  const nScope = retrievalDataScope(buildCtrl, nKey);
+  const eScope = retrievalDataScope(buildCtrl, eKey);
+
+  // Case A: transient daemon pending -> revision bump -> stabilizes after 3 identical clean samples
+  const sequence = [
+    { ...buildCtrl, revision: 41, pending: { kind: "node", id: "n1" } },
+    { ...buildCtrl, revision: 42 },
+    { ...buildCtrl, revision: 42 },
+    { ...buildCtrl, revision: 42 }
+  ];
+  let idx = 0;
+  const stableRes = await waitForGraphIndexQuiescence(
+    {
+      async kvGet(scope, key) {
+        if (scope === "mem:graph:retrieval-control" && key === "current") {
+          return sequence[Math.min(idx++, sequence.length - 1)];
+        }
+        if (scope === nScope && key === nKey) return { head: null, count: 100 };
+        if (scope === eScope && key === eKey) return { head: null, count: 250 };
+        return null;
+      }
+    },
+    { stableSamples: 3, pollIntervalMs: 0, timeoutMs: 1000, sleepFn: async () => {} }
+  );
+  assert.equal(stableRes.quiescent, true);
+  assert.equal(stableRes.samples, 4);
+  assert.equal(stableRes.revision, 42);
+  assert.equal(stableRes.inventoryChecked, true);
+
+  // Case B: continuously changing revision aborts with graph_index_busy_concurrent_writer
+  let rev = 1;
+  await assert.rejects(
+    waitForGraphIndexQuiescence(
+      {
+        async kvGet(scope, key) {
+          if (scope === "mem:graph:retrieval-control" && key === "current") {
+            return { ...buildCtrl, revision: rev++ };
+          }
+          return null;
+        }
+      },
+      { stableSamples: 3, pollIntervalMs: 0, maxAttempts: 5, sleepFn: async () => {} }
+    ),
+    (err) => err instanceof GraphIndexConflictError && err.code === "graph_index_busy_concurrent_writer"
+  );
+
+  // Case C: drifted nodes root count aborts with graph_index_inventory_drift
+  await assert.rejects(
+    waitForGraphIndexQuiescence(
+      {
+        async kvGet(scope, key) {
+          if (scope === "mem:graph:retrieval-control" && key === "current") return buildCtrl;
+          if (scope === nScope && key === nKey) return { head: null, count: 179 };
+          if (scope === eScope && key === eKey) return { head: null, count: 250 };
+          return null;
+        }
+      },
+      { stableSamples: 2, pollIntervalMs: 0, sleepFn: async () => {} }
+    ),
+    (err) => err instanceof GraphIndexConflictError && err.code === "graph_index_inventory_drift"
+  );
+
+  // Case D: runMaintainCycle runs quiescence under lock and releases lock cleanly if quiescence rejects
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "agm-quiesce-maintain-"));
+  const lockPath = path.join(tmpDir, "maintenance.lock");
+  let dedupCalled = false;
+  let quiescenceSawLock = false;
+  try {
+    await assert.rejects(
+      runMaintainCycle(
+        {
+          engine: { async kvList() { return []; }, async kvGet() { return null; } },
+          secret: "s",
+          maintenanceLockPath: lockPath,
+          applyPatchesFn: () => {},
+          quiescenceFn: async () => {
+            quiescenceSawLock = fs.existsSync(lockPath);
+            throw new GraphIndexConflictError("busy", "graph_index_busy_concurrent_writer");
+          },
+          dedupFn: async () => {
+            dedupCalled = true;
+            return {};
+          }
+        },
+        { dryRun: false }
+      ),
+      /busy/
+    );
+    assert.equal(quiescenceSawLock, true, "quiescence preflight must run after acquiring lock");
+    assert.equal(dedupCalled, false, "dedup must never execute when quiescence preflight fails");
+    assert.equal(fs.existsSync(lockPath), false, "finally must release lock when quiescence aborts");
+  } finally {
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
 });

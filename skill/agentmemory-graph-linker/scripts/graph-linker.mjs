@@ -1,6 +1,6 @@
 #!/usr/bin/env node
 /**
- * AgentMemory Knowledge Graph Linker, Beautifier, Cleaner, Deduplicator & Healer (v4.5.5)
+ * AgentMemory Knowledge Graph Linker, Beautifier, Cleaner, Deduplicator & Healer (v4.5.6)
  * Hybrid Neuro-Symbolic / Verification-First & Token-Efficient Graph Toolkit for Antigravity
  *
  * Usage:
@@ -58,7 +58,7 @@ import {
   runApplyAndCompactCycle
 } from "./semantic-planner.mjs";
 
-const VERSION = "4.5.5";
+const VERSION = "4.5.6";
 
 const USAGE_TEXT = `AgentMemory Graph Linker v${VERSION}
 Usage:
@@ -521,6 +521,177 @@ async function listScopeWithFallback({ rawList, rawListKeys, rawGet, chunkSize =
   }
 }
 
+class GraphIndexConflictError extends Error {
+  constructor(message, code = "concurrent_graph_index_mutation") {
+    super(message);
+    this.name = "GraphIndexConflictError";
+    this.code = code;
+  }
+}
+
+/**
+ * Optimistic concurrency guard for out-of-process KV writers.
+ * Throws GraphIndexConflictError if another writer (e.g. daemon mem::graph-extract / mem::graph-build)
+ * modified mem:graph:retrieval-control concurrently, preventing stale control overwrites and root/control drift.
+ */
+function assertControlUnchanged(expected, live, context = "applyRetrievalRecord") {
+  if (!live || typeof live !== "object") return;
+  if (typeof live.status === "string" && live.status !== "ready") {
+    throw new GraphIndexConflictError(
+      `concurrent_graph_index_mutation (${context}): index status is "${live.status}", expected "ready"`,
+      "concurrent_graph_index_mutation"
+    );
+  }
+  if (live.pending || live.batchPending) {
+    throw new GraphIndexConflictError(
+      `concurrent_graph_index_mutation (${context}): daemon write in progress (pending=${Boolean(live.pending)}, batchPending=${Boolean(live.batchPending)})`,
+      "concurrent_graph_index_mutation"
+    );
+  }
+  if (expected?.buildId && live.buildId && live.buildId !== expected.buildId) {
+    throw new GraphIndexConflictError(
+      `concurrent_graph_index_mutation (${context}): buildId changed (${expected.buildId} -> ${live.buildId})`,
+      "concurrent_graph_index_mutation"
+    );
+  }
+  if (
+    Number.isFinite(expected?.revision) &&
+    Number.isFinite(live.revision) &&
+    live.revision !== expected.revision
+  ) {
+    throw new GraphIndexConflictError(
+      `concurrent_graph_index_mutation (${context}): expected revision ${expected.revision}, found ${live.revision}`,
+      "concurrent_graph_index_mutation"
+    );
+  }
+}
+
+/**
+ * Waits until mem:graph:retrieval-control is quiescent (status === "ready", no pending/batchPending,
+ * and buildId/revision/nodes/edges unchanged across `stableSamples` consecutive reads), then verifies
+ * nodes/edges inventory root counts match control before allowing out-of-process KV mutations.
+ */
+async function waitForGraphIndexQuiescence(engine, options = {}) {
+  if (!engine || typeof engine.kvGet !== "function") {
+    return {
+      quiescent: true,
+      skipped: "no_kv_get",
+      samples: 0,
+      waitedMs: 0,
+      inventoryChecked: false
+    };
+  }
+  const stableSamples = Number.isFinite(Number(options.stableSamples))
+    ? Math.max(1, Math.floor(Number(options.stableSamples)))
+    : 3;
+  const pollIntervalMs = Number.isFinite(Number(options.pollIntervalMs))
+    ? Math.max(0, Number(options.pollIntervalMs))
+    : 500;
+  const timeoutMs = Number.isFinite(Number(options.timeoutMs))
+    ? Math.max(0, Number(options.timeoutMs))
+    : 15000;
+  const maxAttempts = Number.isFinite(Number(options.maxAttempts))
+    ? Math.max(stableSamples, Math.floor(Number(options.maxAttempts)))
+    : Math.max(stableSamples + 2, Math.ceil(timeoutMs / Math.max(1, pollIntervalMs)) + 2);
+  const checkInventory = options.checkInventory !== false;
+  const sleepFn =
+    typeof options.sleepFn === "function"
+      ? options.sleepFn
+      : (ms) => new Promise((resolve) => setTimeout(resolve, ms));
+
+  const startedAt = Date.now();
+  let samples = 0;
+  let consecutive = 0;
+  let lastFp = null;
+  let lastCtrl = null;
+
+  while (samples < maxAttempts) {
+    const ctrl = await engine.kvGet("mem:graph:retrieval-control", "current").catch(() => null);
+    samples += 1;
+    if (!ctrl && samples === 1) {
+      return {
+        quiescent: true,
+        skipped: "no_control",
+        samples,
+        waitedMs: Date.now() - startedAt,
+        inventoryChecked: false
+      };
+    }
+    lastCtrl = ctrl;
+    const isReady =
+      Boolean(ctrl) &&
+      (!ctrl.status || ctrl.status === "ready") &&
+      !ctrl.pending &&
+      !ctrl.batchPending;
+    const fp = ctrl
+      ? `${ctrl.buildId || ""}|${ctrl.revision ?? ""}|${ctrl.nodes ?? ""}|${ctrl.edges ?? ""}`
+      : null;
+
+    if (isReady && fp !== null) {
+      if (lastFp === fp) consecutive += 1;
+      else {
+        lastFp = fp;
+        consecutive = 1;
+      }
+      if (consecutive >= stableSamples) break;
+    } else {
+      lastFp = null;
+      consecutive = 0;
+    }
+
+    if (Date.now() - startedAt >= timeoutMs || samples >= maxAttempts) break;
+    if (pollIntervalMs > 0) await sleepFn(pollIntervalMs);
+  }
+
+  const waitedMs = Date.now() - startedAt;
+  if (consecutive < stableSamples) {
+    throw new GraphIndexConflictError(
+      `graph_index_busy_concurrent_writer: retrieval-control did not stabilize after ${samples} polls (${waitedMs}ms; status=${lastCtrl?.status}, revision=${lastCtrl?.revision}, pending=${Boolean(lastCtrl?.pending)}, batchPending=${Boolean(lastCtrl?.batchPending)}). Aborting before KV mutation.`,
+      "graph_index_busy_concurrent_writer"
+    );
+  }
+
+  let inventoryChecked = false;
+  if (checkInventory && lastCtrl?.buildId) {
+    const schema = lastCtrl.schema ?? 2;
+    const nKey = rootKey(lastCtrl, token("nodes", "", schema));
+    const eKey = rootKey(lastCtrl, token("edges", "", schema));
+    const [nRoot, eRoot] = await Promise.all([
+      engine.kvGet(retrievalDataScope(lastCtrl, nKey), nKey).catch(() => null),
+      engine.kvGet(retrievalDataScope(lastCtrl, eKey), eKey).catch(() => null)
+    ]);
+    if (nRoot && Number.isFinite(nRoot.count) && Number.isFinite(lastCtrl.nodes)) {
+      inventoryChecked = true;
+      if (nRoot.count !== lastCtrl.nodes) {
+        throw new GraphIndexConflictError(
+          `graph_index_inventory_drift: nodes root count (${nRoot.count}) !== control.nodes (${lastCtrl.nodes}); aborting before KV mutation. Do NOT auto-trigger graph-index migrate without explicit user confirmation.`,
+          "graph_index_inventory_drift"
+        );
+      }
+    }
+    if (eRoot && Number.isFinite(eRoot.count) && Number.isFinite(lastCtrl.edges)) {
+      inventoryChecked = true;
+      if (eRoot.count < lastCtrl.edges) {
+        throw new GraphIndexConflictError(
+          `graph_index_inventory_drift: edges root count (${eRoot.count}) < control.edges (${lastCtrl.edges}); aborting before KV mutation. Do NOT auto-trigger graph-index migrate without explicit user confirmation.`,
+          "graph_index_inventory_drift"
+        );
+      }
+    }
+  }
+
+  return {
+    quiescent: true,
+    samples,
+    waitedMs,
+    buildId: lastCtrl?.buildId ?? null,
+    revision: lastCtrl?.revision ?? null,
+    nodes: lastCtrl?.nodes ?? null,
+    edges: lastCtrl?.edges ?? null,
+    inventoryChecked
+  };
+}
+
 function createApplyRetrievalRecord({ kvGet, kvSet, kvDelete }) {
   /**
    * Plans and applies an atomic create / update / delete in mem:graph:retrieval-data
@@ -529,8 +700,12 @@ function createApplyRetrievalRecord({ kvGet, kvSet, kvDelete }) {
    *   and schema 5 (compact inline + derived postings without storing .postings on records)
    * - input === null => deletes the record, unlinks all postings, and deletes empty roots
    * - input === object => upserts the record and diffs oldPostings vs newPostings
+   * - Enforces optimistic concurrency against mem:graph:retrieval-control/current before writes & commit
    */
   return async function applyRetrievalRecord(control, kind, id, input) {
+    const liveBefore = await kvGet("mem:graph:retrieval-control", "current");
+    assertControlUnchanged(control, liveBefore, `pre_${kind}_${id}`);
+
     const schema = control.schema ?? 2;
     const compact = isCompactSchema(schema);
     const invPostings = getInventoryPostings(schema);
@@ -672,6 +847,8 @@ function createApplyRetrievalRecord({ kvGet, kvSet, kvDelete }) {
         )
       );
     }
+    const liveCommit = await kvGet("mem:graph:retrieval-control", "current");
+    assertControlUnchanged(control, liveCommit, `commit_${kind}_${id}`);
     await kvSet("mem:graph:retrieval-control", "current", next);
     return { next, writesCount: entries.length };
   };
@@ -3144,7 +3321,8 @@ const DIST_PATCH_KEYS = [
   "graphExtractLockGuard",
   "llmNoOrphans",
   "graphExtractAuditCap",
-  "sessionStoppedWatermark"
+  "sessionStoppedWatermark",
+  "extractBatchLockGuard"
 ];
 
 /**
@@ -3557,6 +3735,52 @@ function applyDistContentPatches(rawContent) {
     changed = true;
   } else if (content.includes("if (!existsSync(lockFile) && !existsSync(homeLockFile)) {")) {
     filePatches.sessionStoppedWatermark = "already_patched";
+  }
+
+  // 11. Mid-flight maintenance.lock guards in 0.9.40+ extractBatch (pre-persistGraphDelta) & extractAll batch loop
+  // Stops already-running mem::graph-extract & mem::graph-build loops before KV writes without falsely marking mem:graph:coverage
+  const rawExtractBatchPersist0940 =
+    "\t\tconst { newNodeCount, newEdgeCount } = await persistGraphDelta(kv, nodes, edges);";
+  const patchedExtractBatchPersist0940 = [
+    '\t\tconst isDirectXmlPersist = Array.isArray(observations) && observations.some((o) => o && o.title === "DIRECT_GRAPH_XML");',
+    '\t\tconst persistLockFile = join(process.env["AGENTMEMORY_DATA_DIR"] || join(homedir(), ".agentmemory"), "maintenance.lock");',
+    '\t\tconst persistHomeLockFile = join(homedir(), ".agentmemory", "maintenance.lock");',
+    '\t\tif (!isDirectXmlPersist && (existsSync(persistLockFile) || existsSync(persistHomeLockFile))) return { nodes: 0, edges: 0, newNodes: 0, newEdges: 0, outcome: "maintenance_locked" };',
+    "\t\tconst { newNodeCount, newEdgeCount } = await persistGraphDelta(kv, nodes, edges);"
+  ].join("\n");
+  const rawExtractAllLoop0940 = [
+    "\t\tfor (const batch of batches) {",
+    "\t\t\tif ((done > 0 || mayStopFirst) && deadline !== void 0 && Date.now() >= deadline) break;",
+    "\t\t\ttry {",
+    "\t\t\t\tconst result = await extractBatch(kv, batch.observations, batch.prompt, hardDeadline);"
+  ].join("\n");
+  const patchedExtractAllLoop0940 = [
+    "\t\tfor (const batch of batches) {",
+    "\t\t\tif ((done > 0 || mayStopFirst) && deadline !== void 0 && Date.now() >= deadline) break;",
+    '\t\t\tconst isDirectXmlLoop = Array.isArray(batch.observations) && batch.observations.some((o) => o && o.title === "DIRECT_GRAPH_XML");',
+    '\t\t\tconst loopLockFile = join(process.env["AGENTMEMORY_DATA_DIR"] || join(homedir(), ".agentmemory"), "maintenance.lock");',
+    '\t\t\tconst loopHomeLockFile = join(homedir(), ".agentmemory", "maintenance.lock");',
+    "\t\t\tif (!isDirectXmlLoop && (existsSync(loopLockFile) || existsSync(loopHomeLockFile))) break;",
+    "\t\t\ttry {",
+    "\t\t\t\tconst result = await extractBatch(kv, batch.observations, batch.prompt, hardDeadline);",
+    '\t\t\t\tif (result.outcome === "maintenance_locked") break;'
+  ].join("\n");
+
+  let extractBatchLockMutated = false;
+  if (content.includes(rawExtractBatchPersist0940) && !content.includes("isDirectXmlPersist")) {
+    content = content.split(rawExtractBatchPersist0940).join(patchedExtractBatchPersist0940);
+    extractBatchLockMutated = true;
+    changed = true;
+  }
+  if (content.includes(rawExtractAllLoop0940) && !content.includes("isDirectXmlLoop")) {
+    content = content.split(rawExtractAllLoop0940).join(patchedExtractAllLoop0940);
+    extractBatchLockMutated = true;
+    changed = true;
+  }
+  if (extractBatchLockMutated) {
+    filePatches.extractBatchLockGuard = "patched_extract_batch_lock_guard";
+  } else if (content.includes("isDirectXmlPersist") && content.includes("isDirectXmlLoop")) {
+    filePatches.extractBatchLockGuard = "already_patched";
   }
 
   return { content, changed, filePatches };
@@ -4758,6 +4982,11 @@ async function removeSelfLoopEdges(deps = {}, options = {}) {
       );
     }
     if (control) {
+      const liveEnd =
+        typeof engine.kvGet === "function"
+          ? await engine.kvGet("mem:graph:retrieval-control", "current").catch(() => null)
+          : null;
+      assertControlUnchanged(control, liveEnd, "removeSelfLoopEdges_final");
       await engine.kvSet("mem:graph:retrieval-control", "current", control);
     }
     if (!skipSnapshot) {
@@ -5206,6 +5435,8 @@ async function runMaintainCycle(deps = {}, options = {}) {
   const mergePlanFn = deps.mergePlanFn || applySemanticMergePlan;
   const budgetSimFn = deps.budgetSimFn || runBudgetSimulation;
   const compactEdgesFn = deps.compactEdgesFn || compactRedundantEdges;
+  const quiescenceFn =
+    deps.quiescenceFn || ((eng, opts) => waitForGraphIndexQuiescence(eng, opts));
 
   const ownsEngine = !deps.engine;
   const engine = deps.engine || (await createGraphKvEngine("graph-linker-maintain"));
@@ -5269,6 +5500,7 @@ async function runMaintainCycle(deps = {}, options = {}) {
     applyPatchesFn({ tuneRamEnv: false });
 
     let acquiredLock = false;
+    let quiescence = null;
     let dedup = null;
     let selfLoops = null;
     let autoSafeMerges = null;
@@ -5288,6 +5520,7 @@ async function runMaintainCycle(deps = {}, options = {}) {
     }
 
     try {
+      quiescence = await quiescenceFn(engine, options.quiescenceOptions || {});
       dedup = await dedupFn(engine);
 
       selfLoops = await removeSelfLoopsFn(
@@ -5460,6 +5693,7 @@ async function runMaintainCycle(deps = {}, options = {}) {
       targetMaxReads,
       lockReleased: !fs.existsSync(lockPath),
       steps: {
+        quiescence,
         dedup,
         selfLoops,
         autoSafeMerges,
@@ -5631,7 +5865,7 @@ function evaluateVerifyInvariants(metrics, strict = false) {
 }
 
 /**
- * Non-destructive v4.5.5 verification gate (--verify-json [--strict]).
+ * Non-destructive v4.5.6 verification gate (--verify-json [--strict]).
  */
 async function runVerifyJson(deps = {}, options = {}) {
   const secret = deps.secret ?? getSecret();
@@ -6136,6 +6370,7 @@ async function main() {
       applySystemAndRamPatches({ tuneRamEnv: false });
       const engine = await createGraphKvEngine("graph-linker-dedup");
       try {
+        await waitForGraphIndexQuiescence(engine);
         const report = await executeDeduplication(engine);
         let autoSafeReport = null;
         if (args.includes("--auto-safe")) {
@@ -6439,9 +6674,17 @@ async function main() {
       const queryLimit = parseFlagNumber(args, "--query-limit", 500);
       const compact = !args.includes("--full");
       const global = args.includes("--global");
-      const report = await withGraphDeps("graph-linker-compact-edges", secret, (deps) =>
-        compactRedundantEdges(deps, { dryRun, targetMaxReads, limit, queryLimit, compact, global })
-      );
+      const report = await withGraphDeps("graph-linker-compact-edges", secret, async (deps) => {
+        if (!dryRun) await waitForGraphIndexQuiescence(deps.engine);
+        return compactRedundantEdges(deps, {
+          dryRun,
+          targetMaxReads,
+          limit,
+          queryLimit,
+          compact,
+          global
+        });
+      });
       emitJsonOutput({ version: VERSION, ...report }, minifyOutput);
       return;
     }
@@ -6532,6 +6775,7 @@ async function main() {
           autoSafeCandidateCount = autoItems.length;
           items = [...items, ...autoItems];
         }
+        if (!dryRun) await waitForGraphIndexQuiescence(deps.engine);
         const mergeRes = await applySemanticMergePlan(deps, items, { dryRun, force });
         return autoSafe ? { ...mergeRes, autoSafeCandidateCount } : mergeRes;
       });
@@ -6611,8 +6855,9 @@ async function main() {
         }
       }
 
-      const report = await withGraphDeps("graph-linker-cycle", secret, (deps) =>
-        runApplyAndCompactCycle(deps, {
+      const report = await withGraphDeps("graph-linker-cycle", secret, async (deps) => {
+        if (!dryRun) await waitForGraphIndexQuiescence(deps.engine);
+        return runApplyAndCompactCycle(deps, {
           mergePlan,
           links,
           autoSafeMerges: bundleAutoSafe,
@@ -6630,8 +6875,8 @@ async function main() {
               { engine: d.engine, secret: d.secret, baseUrl: d.baseUrl },
               verifyOpts
             )
-        })
-      );
+        });
+      });
       emitJsonOutput(report, minifyOutput);
       if (!dryRun && strict && report.verification?.status === "failed") {
         restoreConsole();
@@ -6740,6 +6985,9 @@ export {
   findPositionalPayloadArg,
   installSdkLogGuard,
   parseJsonOrFileArg,
+  GraphIndexConflictError,
+  assertControlUnchanged,
+  waitForGraphIndexQuiescence,
   evaluateVerifyInvariants,
   runVerifyJson,
   runMaintainCycle,
