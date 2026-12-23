@@ -1,4 +1,4 @@
-# AgentMemory Knowledge Graph Linker Reference (v4.5.6)
+# AgentMemory Knowledge Graph Linker Reference (v4.5.7)
 
 ## 1. The `maxReads: 4096` KV Budget Architecture
 
@@ -134,8 +134,8 @@ In AgentMemory, every node and edge lives across **5 synchronized KV layers** in
 ### Verification Gate (`--verify-json [--strict]`)
 `runVerifyJson` & `evaluateVerifyInvariants` run a non-destructive read-only sweep combining `POST /agentmemory/graph/query` (`limit: 500`), `GET /agentmemory/graph/index`, `GET /agentmemory/graph/stats`, `performGraphAudit`, `estimateSubgraphReadCost`, and `maintenance.lock` status:
 - Counts non-self-loop global degrees separately from `selfLoopCount` and splits `unlinkedCount` into `trulyIsolatedViewCount` (`nonSelfDeg === 0`) and `viewOnlyUnlinkedCount` (`nonSelfDeg >= 1`).
-- Returns `{ status: "verified" | "failed", version: "4.5.6", strict, invariants: { unlinkedCount, trulyIsolatedViewCount, viewOnlyUnlinkedCount, globalDeg0Count, selfLoopCount, incompleteRecords, auditReducible, truncated, pageTruncated, fromSnapshot, snapshotStale, budgetSource, budgetExhausted, estimatedReads, maxReads, headroomReads, maintenanceLockActive, coverage, indexState, indexReady, indexSchema, singleScopeBytes, viewNodes, viewEdges, totalStoreNodes, totalStoreEdges, ... }, checks: { viewLinked, noTrulyIsolatedInView, globalConnected, noSelfLoops, indexComplete, auditClean, untruncated, budgetWithinLimit, strictBudgetOk, indexReady, maintenanceUnlocked } }`.
-- Exits `0` iff `trulyIsolatedViewCount === 0 && globalDeg0Count === 0 && selfLoopCount === 0 && incompleteRecords === 0 && auditReducible === 0 && (!strict || !budgetExhausted)` (keeps legacy `viewLinked` fallback when `trulyIsolatedViewCount` is omitted); otherwise exits `1`.
+- Returns `{ status: "verified" | "failed", version: "4.5.7", strict, invariants: { unlinkedCount, trulyIsolatedViewCount, viewOnlyUnlinkedCount, globalDeg0Count, selfLoopCount, incompleteRecords, inventoryCountMatch, nodesRootDelta, edgesRootDelta, coverageSessionsCount, auditReducible, truncated, pageTruncated, fromSnapshot, snapshotStale, budgetSource, budgetExhausted, estimatedReads, maxReads, headroomReads, maintenanceLockActive, coverage, indexState, indexReady, indexSchema, singleScopeBytes, viewNodes, viewEdges, totalStoreNodes, totalStoreEdges, ... }, checks: { viewLinked, noTrulyIsolatedInView, globalConnected, noSelfLoops, indexComplete, inventoryConsistent, auditClean, untruncated, budgetWithinLimit, strictBudgetOk, indexReady, maintenanceUnlocked } }`.
+- Exits `0` iff `trulyIsolatedViewCount === 0 && globalDeg0Count === 0 && selfLoopCount === 0 && incompleteRecords === 0 && inventoryCountMatch !== false && auditReducible === 0 && (!strict || !budgetExhausted)` (keeps legacy `viewLinked` fallback when `trulyIsolatedViewCount` is omitted); otherwise exits `1`.
 - Note on `@agentmemory/agentmemory` pagination, `0.9.39` snapshot overview, and read budget: on `0.9.39+`, unfiltered `POST /agentmemory/graph/query { limit: 500 }` returns `fromSnapshot: true` (top-500 ranked hubs in O(1) snapshot reads). `runVerifyJson` and `edge-compactor.mjs` explicitly probe `{ limit: 500, overview: false }` to measure `GraphIndexReader` `4096`-read budget on the inventory page (`budgetSource: "inventory_page"`), preventing top-500 snapshot hubs from false-failing `--strict` or triggering unintended hub compaction.
 
 ---
@@ -176,6 +176,11 @@ Additional v4.4 router hardening:
 ---
 
 ## 9. Changelog
+
+### v4.5.7 (2026-12-24) — Before/After `deltaSummary`, Index Integrity & Coverage Telemetry, and Graveyard Compaction Accuracy
+- **Structured Before/After `deltaSummary` (`runMaintainCycle`)**: Added top-level `deltaSummary` (`nodesBefore/After/Delta`, `edgesBefore/After/Delta`, `duplicatesMerged`, `autoSafeMerged`, `selfLoopsRemoved`, `redundantEdgesDeleted`, `compactedEdgesCount`, `deadKeysReclaimed`, `graveyardArchivedCount`, `readsBeforeCompaction`, `readsAfter`, `maxReads`, `headroomReadsAfter`, `durationMs`) to `--maintain` JSON output for concise, jargon-free reporting.
+- **Index Integrity & `mem:graph:coverage` Telemetry (`inspectIndexIntegrity`)**: Exposed `inventoryCountMatch`, `nodesRootDelta`, `edgesRootDelta`, and `coverageSessionsCount` in `--status` and `--verify-json --strict`, plus `checks.inventoryConsistent` so any `nodes`/`edges` root-vs-control drift fails verification immediately.
+- **Accurate `--graveyard-compact` Savings & CLI Cleanup (`compactGraveyardFile`, `main`)**: Computed `savingsPercent` from `archiveDeltaBytes` (`archiveBytesWritten - archiveBytesBefore`) rather than counting pre-existing monthly `.jsonl.gz` archive sizes against hot file bytes (eliminating misleading negative percentages), skipped rewriting unchanged archive files, removed a duplicate `--clean-self-loops` branch in `main()`, and bumped `VERSION` / `PLANNER_VERSION` to `"4.5.7"`.
 
 ### v4.5.6 (2026-12-24) — 3-Layer Concurrent-Writer Immunity, Mid-Flight `extractBatch` Lock Guard & Index-Rebuild Guardrail
 - **Layer 1 — Mid-Flight `extractBatch` & `extractAll` Lock Guard (Dist Patch #11 in `applyDistContentPatches`)**: Guards both the `extractAll` batch loop (before calling `extractBatch`) and `extractBatch` right before `persistGraphDelta(kv, nodes, edges)` against dual-path `maintenance.lock` (unless `DIRECT_GRAPH_XML`), stopping already-running `mem::graph-extract` and `mem::graph-build` loops cleanly without writing to KV or falsely marking `mem:graph:coverage`.

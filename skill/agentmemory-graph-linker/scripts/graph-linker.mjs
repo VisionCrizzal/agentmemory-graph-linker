@@ -1,6 +1,6 @@
 #!/usr/bin/env node
 /**
- * AgentMemory Knowledge Graph Linker, Beautifier, Cleaner, Deduplicator & Healer (v4.5.6)
+ * AgentMemory Knowledge Graph Linker, Beautifier, Cleaner, Deduplicator & Healer (v4.5.7)
  * Hybrid Neuro-Symbolic / Verification-First & Token-Efficient Graph Toolkit for Antigravity
  *
  * Usage:
@@ -58,7 +58,7 @@ import {
   runApplyAndCompactCycle
 } from "./semantic-planner.mjs";
 
-const VERSION = "4.5.6";
+const VERSION = "4.5.7";
 
 const USAGE_TEXT = `AgentMemory Graph Linker v${VERSION}
 Usage:
@@ -692,6 +692,82 @@ async function waitForGraphIndexQuiescence(engine, options = {}) {
   };
 }
 
+/**
+ * Inspects schema 2–5 inventory root parity against mem:graph:retrieval-control/current
+ * and counts 0.9.40+ mem:graph:coverage tracked sessions. Non-destructive and safe on minimal mocks.
+ */
+async function inspectIndexIntegrity(engine, preloadedControl = undefined) {
+  const empty = {
+    indexBuildId: null,
+    indexSchema: null,
+    controlNodes: null,
+    controlEdges: null,
+    nodesRootCount: null,
+    edgesRootCount: null,
+    nodesRootDelta: null,
+    edgesRootDelta: null,
+    inventoryCountMatch: null,
+    coverageSessionsCount: null
+  };
+  if (!engine || typeof engine.kvGet !== "function") return empty;
+
+  const [ctrl, coverageKeys] = await Promise.all([
+    preloadedControl !== undefined
+      ? Promise.resolve(preloadedControl)
+      : engine.kvGet("mem:graph:retrieval-control", "current").catch(() => null),
+    typeof engine.kvListKeys === "function"
+      ? engine.kvListKeys("mem:graph:coverage").catch(() => null)
+      : Promise.resolve(null)
+  ]);
+
+  const coverageSessionsCount = Array.isArray(coverageKeys) ? coverageKeys.length : null;
+  if (!ctrl || typeof ctrl !== "object") {
+    return { ...empty, coverageSessionsCount };
+  }
+
+  const schema = ctrl.schema ?? 2;
+  const controlNodes = Number.isFinite(ctrl.nodes) ? ctrl.nodes : null;
+  const controlEdges = Number.isFinite(ctrl.edges) ? ctrl.edges : null;
+  let nodesRootCount = null;
+  let edgesRootCount = null;
+
+  if (ctrl.buildId) {
+    const nKey = rootKey(ctrl, token("nodes", "", schema));
+    const eKey = rootKey(ctrl, token("edges", "", schema));
+    const [nRoot, eRoot] = await Promise.all([
+      engine.kvGet(retrievalDataScope(ctrl, nKey), nKey).catch(() => null),
+      engine.kvGet(retrievalDataScope(ctrl, eKey), eKey).catch(() => null)
+    ]);
+    if (nRoot && Number.isFinite(nRoot.count)) nodesRootCount = nRoot.count;
+    if (eRoot && Number.isFinite(eRoot.count)) edgesRootCount = eRoot.count;
+  }
+
+  const nodesRootDelta =
+    nodesRootCount !== null && controlNodes !== null ? nodesRootCount - controlNodes : null;
+  const edgesRootDelta =
+    edgesRootCount !== null && controlEdges !== null ? edgesRootCount - controlEdges : null;
+
+  let inventoryCountMatch = null;
+  if (nodesRootDelta !== null || edgesRootDelta !== null) {
+    const nodesOk = nodesRootDelta === null || nodesRootDelta === 0;
+    const edgesOk = edgesRootDelta === null || edgesRootDelta >= 0;
+    inventoryCountMatch = nodesOk && edgesOk;
+  }
+
+  return {
+    indexBuildId: ctrl.buildId ?? null,
+    indexSchema: schema,
+    controlNodes,
+    controlEdges,
+    nodesRootCount,
+    edgesRootCount,
+    nodesRootDelta,
+    edgesRootDelta,
+    inventoryCountMatch,
+    coverageSessionsCount
+  };
+}
+
 function createApplyRetrievalRecord({ kvGet, kvSet, kvDelete }) {
   /**
    * Plans and applies an atomic create / update / delete in mem:graph:retrieval-data
@@ -1269,7 +1345,10 @@ function compactGraveyardFile({ graveyardPath = GRAVEYARD_PATH, days = 14, dryRu
       archivedCount: 0,
       bytesBefore: 0,
       hotBytesAfter: 0,
+      hotBytesSaved: 0,
+      archiveBytesBefore: 0,
       archiveBytesWritten: 0,
+      archiveDeltaBytes: 0,
       totalBytesAfter: 0,
       savingsPercent: 0,
       archiveFiles: listGraveyardArchivePaths(archiveDir).map((p) => path.basename(p))
@@ -1324,22 +1403,30 @@ function compactGraveyardFile({ graveyardPath = GRAVEYARD_PATH, days = 14, dryRu
       archivedCount: 0,
       bytesBefore,
       hotBytesAfter: bytesBefore,
+      hotBytesSaved: 0,
+      archiveBytesBefore: 0,
       archiveBytesWritten: 0,
+      archiveDeltaBytes: 0,
       totalBytesAfter: bytesBefore,
       savingsPercent: 0,
       archiveFiles: listGraveyardArchivePaths(archiveDir).map((p) => path.basename(p))
     };
   }
 
+  let archiveBytesBefore = 0;
   let archiveBytesWritten = 0;
   const affectedArchiveFiles = [];
   for (const [monthKey, monthLines] of Array.from(toArchiveByMonth.entries()).sort()) {
     const archivePath = path.join(archiveDir, `graveyard-archive-${monthKey}.jsonl.gz`);
     affectedArchiveFiles.push(path.basename(archivePath));
     let existingLines = [];
+    let prevSize = 0;
     if (fs.existsSync(archivePath)) {
       try {
-        existingLines = gunzipSync(fs.readFileSync(archivePath))
+        const prevBuf = fs.readFileSync(archivePath);
+        prevSize = prevBuf.length;
+        archiveBytesBefore += prevSize;
+        existingLines = gunzipSync(prevBuf)
           .toString("utf8")
           .split("\n")
           .map((l) => l.trim())
@@ -1348,11 +1435,17 @@ function compactGraveyardFile({ graveyardPath = GRAVEYARD_PATH, days = 14, dryRu
     }
     const seen = new Set(existingLines);
     const mergedLines = [...existingLines];
+    let addedForMonth = 0;
     for (const l of monthLines) {
       if (!seen.has(l)) {
         seen.add(l);
         mergedLines.push(l);
+        addedForMonth += 1;
       }
+    }
+    if (addedForMonth === 0 && prevSize > 0) {
+      archiveBytesWritten += prevSize;
+      continue;
     }
     const payloadBuf = Buffer.from(mergedLines.join("\n") + "\n", "utf8");
     const gzBuf = gzipSync(payloadBuf, { level: 9 });
@@ -1371,10 +1464,13 @@ function compactGraveyardFile({ graveyardPath = GRAVEYARD_PATH, days = 14, dryRu
     fs.renameSync(tmpHot, graveyardPath);
   }
 
+  const hotBytesSaved = Math.max(0, bytesBefore - hotBytesAfter);
+  const archiveDeltaBytes = Math.max(0, archiveBytesWritten - archiveBytesBefore);
   const totalBytesAfter = hotBytesAfter + archiveBytesWritten;
+  const effectiveAfterForHot = hotBytesAfter + archiveDeltaBytes;
   const savingsPercent =
     bytesBefore > 0
-      ? Number((((bytesBefore - totalBytesAfter) / bytesBefore) * 100).toFixed(1))
+      ? Number((((bytesBefore - effectiveAfterForHot) / bytesBefore) * 100).toFixed(1))
       : 0;
 
   return {
@@ -1387,7 +1483,10 @@ function compactGraveyardFile({ graveyardPath = GRAVEYARD_PATH, days = 14, dryRu
     archivedCount,
     bytesBefore,
     hotBytesAfter,
+    hotBytesSaved,
+    archiveBytesBefore,
     archiveBytesWritten,
+    archiveDeltaBytes,
     totalBytesAfter,
     savingsPercent,
     archiveFiles: Array.from(
@@ -5497,6 +5596,7 @@ async function runMaintainCycle(deps = {}, options = {}) {
       };
     }
 
+    const maintainStartedAt = Date.now();
     applyPatchesFn({ tuneRamEnv: false });
 
     let acquiredLock = false;
@@ -5505,6 +5605,7 @@ async function runMaintainCycle(deps = {}, options = {}) {
     let selfLoops = null;
     let autoSafeMerges = null;
     let beautifyPass1 = null;
+    let budgetMid = null;
     let compaction = null;
     let beautifySweep = null;
     let reclaimDead = null;
@@ -5588,7 +5689,7 @@ async function runMaintainCycle(deps = {}, options = {}) {
         });
       }
 
-      const budgetMid = await budgetSimFn(
+      budgetMid = await budgetSimFn(
         { engine, secret, baseUrl, queryGraph: queryGraphFn, fetch: fetchImpl },
         { targetMaxReads, limit }
       );
@@ -5684,6 +5785,67 @@ async function runMaintainCycle(deps = {}, options = {}) {
           )
         : compaction;
 
+    const nodesBefore =
+      Number.isFinite(quiescence?.nodes)
+        ? quiescence.nodes
+        : Number.isFinite(dedup?.totalStoreNodes)
+          ? dedup.totalStoreNodes + (dedup?.mergedDuplicateNodesCount || 0)
+          : null;
+    const edgesBefore =
+      Number.isFinite(quiescence?.edges)
+        ? quiescence.edges
+        : Number.isFinite(dedup?.totalStoreEdges)
+          ? dedup.totalStoreEdges + (dedup?.deletedRedundantEdgesCount || 0)
+          : null;
+    const nodesAfter =
+      Number.isFinite(verification?.invariants?.totalStoreNodes)
+        ? verification.invariants.totalStoreNodes
+        : Number.isFinite(autoSafeMerges?.totalStoreNodes)
+          ? autoSafeMerges.totalStoreNodes
+          : Number.isFinite(dedup?.totalStoreNodes)
+            ? dedup.totalStoreNodes
+            : null;
+    const edgesAfter =
+      Number.isFinite(verification?.invariants?.totalStoreEdges)
+        ? verification.invariants.totalStoreEdges
+        : Number.isFinite(autoSafeMerges?.totalStoreEdges)
+          ? autoSafeMerges.totalStoreEdges
+          : Number.isFinite(dedup?.totalStoreEdges)
+            ? dedup.totalStoreEdges
+            : null;
+    const deltaSummary = {
+      nodesBefore,
+      nodesAfter,
+      nodesDelta:
+        nodesBefore !== null && nodesAfter !== null ? nodesAfter - nodesBefore : null,
+      edgesBefore,
+      edgesAfter,
+      edgesDelta:
+        edgesBefore !== null && edgesAfter !== null ? edgesAfter - edgesBefore : null,
+      duplicatesMerged: dedup?.mergedDuplicateNodesCount || 0,
+      autoSafeMerged: autoSafeMerges?.mergedCount || 0,
+      selfLoopsRemoved: selfLoops?.removedCount || 0,
+      redundantEdgesDeleted:
+        (dedup?.deletedRedundantEdgesCount || 0) +
+        (autoSafeMerges?.deletedRedundantEdgesCount || 0),
+      compactedEdgesCount: compaction?.compactedCount || 0,
+      deadKeysReclaimed: reclaimDead?.totalKeysDeleted || 0,
+      graveyardArchivedCount: graveyardCompact?.archivedCount || 0,
+      readsBeforeCompaction: Number.isFinite(budgetMid?.estimatedReads)
+        ? budgetMid.estimatedReads
+        : null,
+      readsAfter: Number.isFinite(verification?.invariants?.estimatedReads)
+        ? verification.invariants.estimatedReads
+        : null,
+      maxReads: Number.isFinite(verification?.invariants?.maxReads)
+        ? verification.invariants.maxReads
+        : 4096,
+      headroomReadsAfter: Number.isFinite(verification?.invariants?.headroomReads)
+        ? verification.invariants.headroomReads
+        : null,
+      durationMs: Math.max(0, Date.now() - maintainStartedAt)
+    };
+
     return {
       status: verification?.status === "verified" ? "maintained" : "verification_failed",
       version: VERSION,
@@ -5692,6 +5854,7 @@ async function runMaintainCycle(deps = {}, options = {}) {
       forceViewLinks,
       targetMaxReads,
       lockReleased: !fs.existsSync(lockPath),
+      deltaSummary,
       steps: {
         quiescence,
         dedup,
@@ -5841,12 +6004,15 @@ function evaluateVerifyInvariants(metrics, strict = false) {
       ? metrics.budgetExhausted
       : truncated;
 
+  const inventoryConsistent = metrics?.inventoryCountMatch !== false;
+
   const checks = {
     viewLinked: unlinkedCount === 0,
     noTrulyIsolatedInView: trulyIsolatedViewCount === 0,
     globalConnected: globalDeg0Count === 0,
     noSelfLoops: selfLoopCount === 0,
     indexComplete: incompleteRecords === 0,
+    inventoryConsistent,
     auditClean: auditReducible === 0,
     untruncated: !truncated,
     budgetWithinLimit: !budgetExhausted,
@@ -5858,6 +6024,7 @@ function evaluateVerifyInvariants(metrics, strict = false) {
     checks.globalConnected &&
     checks.noSelfLoops &&
     checks.indexComplete &&
+    checks.inventoryConsistent &&
     checks.auditClean &&
     checks.strictBudgetOk;
 
@@ -5865,7 +6032,7 @@ function evaluateVerifyInvariants(metrics, strict = false) {
 }
 
 /**
- * Non-destructive v4.5.6 verification gate (--verify-json [--strict]).
+ * Non-destructive v4.5.7 verification gate (--verify-json [--strict]).
  */
 async function runVerifyJson(deps = {}, options = {}) {
   const secret = deps.secret ?? getSecret();
@@ -5983,6 +6150,7 @@ async function runVerifyJson(deps = {}, options = {}) {
           : "partial"
         : "unknown");
 
+    const integrity = await inspectIndexIntegrity(engine, control);
     const { verified, checks } = evaluateVerifyInvariants(
       {
         unlinkedCount,
@@ -5990,6 +6158,7 @@ async function runVerifyJson(deps = {}, options = {}) {
         globalDeg0Count,
         selfLoopCount,
         incompleteRecords,
+        inventoryCountMatch: integrity.inventoryCountMatch,
         auditReducible,
         truncated,
         budgetExhausted
@@ -6008,6 +6177,10 @@ async function runVerifyJson(deps = {}, options = {}) {
         globalDeg0Count,
         selfLoopCount,
         incompleteRecords,
+        inventoryCountMatch: integrity.inventoryCountMatch,
+        nodesRootDelta: integrity.nodesRootDelta,
+        edgesRootDelta: integrity.edgesRootDelta,
+        coverageSessionsCount: integrity.coverageSessionsCount,
         auditReducible,
         truncated,
         pageTruncated: truncated,
@@ -6276,14 +6449,27 @@ async function main() {
     }
 
     if (mode === "--status") {
-      const [{ data, nodes, edges, unlinked, degrees }, indexData] = await Promise.all([
+      const [{ data, nodes, edges, unlinked, degrees }, indexData, integrity] = await Promise.all([
         queryGraph(secret),
         fetch(`${BASE_URL}/agentmemory/graph/index`, {
           method: "GET",
           headers: { Authorization: `Bearer ${secret}` }
         })
           .then((res) => (res.ok ? res.json() : null))
-          .catch(() => null)
+          .catch(() => null),
+        (async () => {
+          let eng = null;
+          try {
+            eng = await createGraphKvEngine("graph-linker-status");
+            return await inspectIndexIntegrity(eng);
+          } catch {
+            return null;
+          } finally {
+            if (eng?.worker?.shutdown) {
+              await eng.worker.shutdown().catch(() => {});
+            }
+          }
+        })()
       ]);
       const edgeTypes = {};
       for (const e of edges) edgeTypes[e.type] = (edgeTypes[e.type] || 0) + 1;
@@ -6300,6 +6486,11 @@ async function main() {
           fromSnapshot: Boolean(data.fromSnapshot),
           snapshotStale: Boolean(indexData?.control?.snapshotStale),
           indexState: indexData?.state ?? null,
+          indexSchema: integrity?.indexSchema ?? indexData?.schema ?? null,
+          inventoryCountMatch: integrity?.inventoryCountMatch ?? null,
+          nodesRootDelta: integrity?.nodesRootDelta ?? null,
+          edgesRootDelta: integrity?.edgesRootDelta ?? null,
+          coverageSessionsCount: integrity?.coverageSessionsCount ?? null,
           singleScopeBytes:
             typeof indexData?.singleScopeBytes === "number" ? indexData.singleScopeBytes : null,
           totalStoreNodes: data.totalNodes,
@@ -6414,17 +6605,6 @@ async function main() {
       restoreConsole();
       process.exit(0);
     }
-
-  if (mode === "--clean-self-loops") {
-    const dryRun = args.includes("--dry-run");
-    const report = await removeSelfLoopEdges(
-      { secret, baseUrl: BASE_URL, graveyardPath: GRAVEYARD_PATH, rebuildSnapshot },
-      { dryRun, graveyardPath: GRAVEYARD_PATH }
-    );
-    emitJsonOutput(report, minifyOutput);
-    restoreConsole();
-    process.exit(0);
-  }
 
   if (mode === "--rename") {
     applySystemAndRamPatches({ tuneRamEnv: false });
@@ -6988,6 +7168,7 @@ export {
   GraphIndexConflictError,
   assertControlUnchanged,
   waitForGraphIndexQuiescence,
+  inspectIndexIntegrity,
   evaluateVerifyInvariants,
   runVerifyJson,
   runMaintainCycle,

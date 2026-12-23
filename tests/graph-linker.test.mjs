@@ -47,6 +47,7 @@ import {
   GraphIndexConflictError,
   assertControlUnchanged,
   waitForGraphIndexQuiescence,
+  inspectIndexIntegrity,
   listGraveyardArchivePaths,
   evaluateVerifyInvariants,
   runVerifyJson,
@@ -175,8 +176,8 @@ test("classifyNodeDomain and determineSemanticRelation classify domains and rela
   );
 });
 
-test("evaluateVerifyInvariants and runVerifyJson enforce non-destructive v4.5.6 verification gates", async () => {
-  assert.equal(VERSION, "4.5.6");
+test("evaluateVerifyInvariants and runVerifyJson enforce non-destructive v4.5.7 verification gates", async () => {
+  assert.equal(VERSION, "4.5.7");
   // Backward-compatible fallback when budgetExhausted is omitted
   assert.equal(
     evaluateVerifyInvariants(
@@ -345,7 +346,7 @@ test("evaluateVerifyInvariants and runVerifyJson enforce non-destructive v4.5.6 
     );
 
     assert.equal(report.status, "verified");
-    assert.equal(report.version, "4.5.6");
+    assert.equal(report.version, "4.5.7");
     assert.equal(report.invariants.unlinkedCount, 0);
     assert.equal(report.invariants.trulyIsolatedViewCount, 0);
     assert.equal(report.invariants.viewOnlyUnlinkedCount, 0);
@@ -385,7 +386,7 @@ test("evaluateVerifyInvariants and runVerifyJson enforce non-destructive v4.5.6 
   assert.equal(schema3Report.invariants.singleScopeBytes, 524288);
 });
 
-test("CLI --help prints v4.5.6 usage and unknown flags exit non-zero without touching live DB", async () => {
+test("CLI --help prints v4.5.7 usage and unknown flags exit non-zero without touching live DB", async () => {
   const isolatedDataDir = path.join(os.tmpdir(), `agm-isolated-${process.pid}`);
   const isolatedEnv = {
     ...process.env,
@@ -396,7 +397,7 @@ test("CLI --help prints v4.5.6 usage and unknown flags exit non-zero without tou
   const { stdout } = await execFileAsync(process.execPath, [GRAPH_LINKER_PATH, "--help"], {
     env: isolatedEnv
   });
-  assert.match(stdout, /AgentMemory Graph Linker v4\.5\.6/);
+  assert.match(stdout, /AgentMemory Graph Linker v4\.5\.7/);
   assert.match(stdout, /--maintain/);
   assert.match(stdout, /--force-view-links/);
   assert.match(stdout, /--clean-self-loops/);
@@ -423,7 +424,7 @@ test("CLI --help prints v4.5.6 usage and unknown flags exit non-zero without tou
     (err) => {
       assert.notEqual(err.code, 0);
       assert.match(err.stderr, /Unknown flag: --not-a-valid-flag/);
-      assert.match(err.stderr, /AgentMemory Graph Linker v4\.5\.6/);
+      assert.match(err.stderr, /AgentMemory Graph Linker v4\.5\.7/);
       return true;
     }
   );
@@ -1496,7 +1497,7 @@ test("v4.5.3 runMaintainCycle supports zero-mutation dry-run, closed-loop mainte
       graveyardDays: 1
     });
     assert.equal(dryReport.status, "dry_run");
-    assert.equal(dryReport.version, "4.5.6");
+    assert.equal(dryReport.version, "4.5.7");
     assert.equal(dryReport.dryRun, true);
     assert.equal(dryReport.forceViewLinks, false);
     assert.equal(dryReport.selfLoopsFound, 2);
@@ -1591,7 +1592,7 @@ test("v4.5.3 runMaintainCycle supports zero-mutation dry-run, closed-loop mainte
       targetMaxReads: 3750
     });
     assert.equal(liveReport.status, "maintained");
-    assert.equal(liveReport.version, "4.5.6");
+    assert.equal(liveReport.version, "4.5.7");
     assert.equal(liveReport.forceViewLinks, false);
     assert.equal(liveReport.lockReleased, true);
     assert.equal(liveReport.steps.selfLoops.status, "clean");
@@ -1842,7 +1843,7 @@ test("v4.5.3 pickAnchorForIsolatedNode and runBeautify skip viewOnlyUnlinked by 
     },
     rebuildSnapshotFn: async () => { rebuildCalls += 1; }
   });
-  assert.equal(noOpReport.version, "4.5.6");
+  assert.equal(noOpReport.version, "4.5.7");
   assert.equal(noOpReport.forceViewLinks, false);
   assert.equal(noOpReport.trulyIsolatedViewCount, 0);
   assert.equal(noOpReport.viewOnlyUnlinkedCount, 1);
@@ -2356,6 +2357,165 @@ test("v4.5.6 waitForGraphIndexQuiescence waits for stability, detects inventory 
     assert.equal(quiescenceSawLock, true, "quiescence preflight must run after acquiring lock");
     assert.equal(dedupCalled, false, "dedup must never execute when quiescence preflight fails");
     assert.equal(fs.existsSync(lockPath), false, "finally must release lock when quiescence aborts");
+  } finally {
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test("v4.5.7 inspectIndexIntegrity checks inventory parity + coverage sessions, runMaintainCycle reports deltaSummary, and compactGraveyardFile computes incremental archive savings", async () => {
+  const buildCtrl = {
+    buildId: "b_s5_int",
+    schema: 5,
+    status: "ready",
+    revision: 7,
+    nodes: 500,
+    edges: 1200
+  };
+  const nKey = rootKey(buildCtrl, token("nodes", "", 5));
+  const eKey = rootKey(buildCtrl, token("edges", "", 5));
+  const nScope = retrievalDataScope(buildCtrl, nKey);
+  const eScope = retrievalDataScope(buildCtrl, eKey);
+
+  // 1. Clean parity + 3 coverage sessions
+  const cleanIntegrity = await inspectIndexIntegrity({
+    async kvGet(scope, key) {
+      if (scope === "mem:graph:retrieval-control" && key === "current") return buildCtrl;
+      if (scope === nScope && key === nKey) return { head: null, count: 500 };
+      if (scope === eScope && key === eKey) return { head: null, count: 1200 };
+      return null;
+    },
+    async kvListKeys(scope) {
+      return scope === "mem:graph:coverage" ? ["sess_1", "sess_2", "sess_3"] : [];
+    }
+  });
+  assert.equal(cleanIntegrity.inventoryCountMatch, true);
+  assert.equal(cleanIntegrity.nodesRootDelta, 0);
+  assert.equal(cleanIntegrity.edgesRootDelta, 0);
+  assert.equal(cleanIntegrity.coverageSessionsCount, 3);
+
+  // 2. Drifted nodes root fails evaluateVerifyInvariants immediately
+  const driftedIntegrity = await inspectIndexIntegrity({
+    async kvGet(scope, key) {
+      if (scope === "mem:graph:retrieval-control" && key === "current") return buildCtrl;
+      if (scope === nScope && key === nKey) return { head: null, count: 579 };
+      if (scope === eScope && key === eKey) return { head: null, count: 1200 };
+      return null;
+    }
+  });
+  assert.equal(driftedIntegrity.inventoryCountMatch, false);
+  assert.equal(driftedIntegrity.nodesRootDelta, 79);
+  const invCheck = evaluateVerifyInvariants(
+    {
+      unlinkedCount: 0,
+      trulyIsolatedViewCount: 0,
+      globalDeg0Count: 0,
+      selfLoopCount: 0,
+      incompleteRecords: 0,
+      inventoryCountMatch: false,
+      auditReducible: 0,
+      truncated: false,
+      budgetExhausted: false
+    },
+    true
+  );
+  assert.equal(invCheck.verified, false);
+  assert.equal(invCheck.checks.inventoryConsistent, false);
+
+  // 3. runMaintainCycle includes accurate Before/After deltaSummary
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "agm-v457-test-"));
+  const lockPath = path.join(tmpDir, "maintenance.lock");
+  const graveyardPath = path.join(tmpDir, "graveyard.jsonl");
+  try {
+    const report = await runMaintainCycle(
+      {
+        engine: { async kvList() { return []; }, async kvGet() { return null; } },
+        secret: "s",
+        maintenanceLockPath: lockPath,
+        graveyardPath,
+        applyPatchesFn: () => {},
+        quiescenceFn: async () => ({ quiescent: true, nodes: 1000, edges: 2500 }),
+        dedupFn: async () => ({
+          mergedDuplicateNodesCount: 12,
+          deletedRedundantEdgesCount: 30,
+          totalStoreNodes: 988,
+          totalStoreEdges: 2470
+        }),
+        removeSelfLoopsFn: async () => ({ removedCount: 2 }),
+        autoSafeScanFn: async () => ({ autoSafePlan: [{ keep: "a", merge: "b" }] }),
+        mergePlanFn: async () => ({
+          mergedCount: 1,
+          deletedRedundantEdgesCount: 4,
+          totalStoreNodes: 987,
+          totalStoreEdges: 2464
+        }),
+        budgetSimFn: async () => ({ estimatedReads: 3900, maxReads: 4096, wouldTruncate: false }),
+        compactEdgesFn: async () => ({ compactedCount: 5 }),
+        reclaimFn: async () => ({ totalKeysDeleted: 9 }),
+        verifyFn: async () => ({
+          status: "verified",
+          invariants: {
+            totalStoreNodes: 987,
+            totalStoreEdges: 2459,
+            estimatedReads: 3400,
+            maxReads: 4096,
+            headroomReads: 696
+          }
+        })
+      },
+      { dryRun: false, targetMaxReads: 3750 }
+    );
+    assert.equal(report.version, "4.5.7");
+    assert.equal(report.deltaSummary.nodesBefore, 1000);
+    assert.equal(report.deltaSummary.nodesAfter, 987);
+    assert.equal(report.deltaSummary.nodesDelta, -13);
+    assert.equal(report.deltaSummary.edgesBefore, 2500);
+    assert.equal(report.deltaSummary.edgesAfter, 2459);
+    assert.equal(report.deltaSummary.edgesDelta, -41);
+    assert.equal(report.deltaSummary.duplicatesMerged, 12);
+    assert.equal(report.deltaSummary.autoSafeMerged, 1);
+    assert.equal(report.deltaSummary.selfLoopsRemoved, 2);
+    assert.equal(report.deltaSummary.redundantEdgesDeleted, 34);
+    assert.equal(report.deltaSummary.compactedEdgesCount, 5);
+    assert.equal(report.deltaSummary.deadKeysReclaimed, 9);
+    assert.equal(report.deltaSummary.readsBeforeCompaction, 3900);
+    assert.equal(report.deltaSummary.readsAfter, 3400);
+    assert.equal(report.deltaSummary.headroomReadsAfter, 696);
+    assert.equal(typeof report.deltaSummary.durationMs, "number");
+
+    // 4. compactGraveyardFile incremental savings stay positive when appending to existing monthly .jsonl.gz
+    const oldBatch1 = Array.from({ length: 120 }, (_, i) =>
+      JSON.stringify({
+        archivedAt: "2026-11-01T00:00:00.000Z",
+        kind: "node",
+        node: { id: `gn_old_${i}`, name: `HistoricalDuplicateEntity_${i}_payload_repeated_text` }
+      })
+    );
+    fs.writeFileSync(graveyardPath, oldBatch1.join("\n") + "\n", "utf8");
+    const firstCompact = compactGraveyardFile({ graveyardPath, days: 1, dryRun: false });
+    assert.equal(firstCompact.archivedCount, 120);
+    assert.ok(firstCompact.savingsPercent > 50, `expected >50% savings on initial archive, got ${firstCompact.savingsPercent}`);
+
+    const oldBatch2 = Array.from({ length: 40 }, (_, i) =>
+      JSON.stringify({
+        archivedAt: "2026-11-02T00:00:00.000Z",
+        kind: "node",
+        node: { id: `gn_old2_${i}`, name: `SecondBatchHistoricalDuplicate_${i}_payload_repeated_text` }
+      })
+    );
+    const freshHot = JSON.stringify({
+      archivedAt: new Date().toISOString(),
+      kind: "node",
+      node: { id: "gn_hot", name: "RecentHotEntry" }
+    });
+    fs.writeFileSync(graveyardPath, [...oldBatch2, freshHot].join("\n") + "\n", "utf8");
+    const secondCompact = compactGraveyardFile({ graveyardPath, days: 1, dryRun: false });
+    assert.equal(secondCompact.archivedCount, 40);
+    assert.ok(secondCompact.archiveBytesBefore > 0);
+    assert.ok(secondCompact.hotBytesSaved > 0);
+    assert.ok(
+      secondCompact.savingsPercent > 0,
+      `incremental savings must be positive even when monthly archive already exists, got ${secondCompact.savingsPercent}`
+    );
   } finally {
     fs.rmSync(tmpDir, { recursive: true, force: true });
   }
