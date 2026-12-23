@@ -172,8 +172,8 @@ test("classifyNodeDomain and determineSemanticRelation classify domains and rela
   );
 });
 
-test("evaluateVerifyInvariants and runVerifyJson enforce non-destructive v4.5.4 verification gates", async () => {
-  assert.equal(VERSION, "4.5.4");
+test("evaluateVerifyInvariants and runVerifyJson enforce non-destructive v4.5.5 verification gates", async () => {
+  assert.equal(VERSION, "4.5.5");
   // Backward-compatible fallback when budgetExhausted is omitted
   assert.equal(
     evaluateVerifyInvariants(
@@ -342,7 +342,7 @@ test("evaluateVerifyInvariants and runVerifyJson enforce non-destructive v4.5.4 
     );
 
     assert.equal(report.status, "verified");
-    assert.equal(report.version, "4.5.4");
+    assert.equal(report.version, "4.5.5");
     assert.equal(report.invariants.unlinkedCount, 0);
     assert.equal(report.invariants.trulyIsolatedViewCount, 0);
     assert.equal(report.invariants.viewOnlyUnlinkedCount, 0);
@@ -382,7 +382,7 @@ test("evaluateVerifyInvariants and runVerifyJson enforce non-destructive v4.5.4 
   assert.equal(schema3Report.invariants.singleScopeBytes, 524288);
 });
 
-test("CLI --help prints v4.5.4 usage and unknown flags exit non-zero without touching live DB", async () => {
+test("CLI --help prints v4.5.5 usage and unknown flags exit non-zero without touching live DB", async () => {
   const isolatedDataDir = path.join(os.tmpdir(), `agm-isolated-${process.pid}`);
   const isolatedEnv = {
     ...process.env,
@@ -393,7 +393,7 @@ test("CLI --help prints v4.5.4 usage and unknown flags exit non-zero without tou
   const { stdout } = await execFileAsync(process.execPath, [GRAPH_LINKER_PATH, "--help"], {
     env: isolatedEnv
   });
-  assert.match(stdout, /AgentMemory Graph Linker v4\.5\.4/);
+  assert.match(stdout, /AgentMemory Graph Linker v4\.5\.5/);
   assert.match(stdout, /--maintain/);
   assert.match(stdout, /--force-view-links/);
   assert.match(stdout, /--clean-self-loops/);
@@ -420,7 +420,7 @@ test("CLI --help prints v4.5.4 usage and unknown flags exit non-zero without tou
     (err) => {
       assert.notEqual(err.code, 0);
       assert.match(err.stderr, /Unknown flag: --not-a-valid-flag/);
-      assert.match(err.stderr, /AgentMemory Graph Linker v4\.5\.4/);
+      assert.match(err.stderr, /AgentMemory Graph Linker v4\.5\.5/);
       return true;
     }
   );
@@ -1488,7 +1488,7 @@ test("v4.5.3 runMaintainCycle supports zero-mutation dry-run, closed-loop mainte
       graveyardDays: 1
     });
     assert.equal(dryReport.status, "dry_run");
-    assert.equal(dryReport.version, "4.5.4");
+    assert.equal(dryReport.version, "4.5.5");
     assert.equal(dryReport.dryRun, true);
     assert.equal(dryReport.forceViewLinks, false);
     assert.equal(dryReport.selfLoopsFound, 2);
@@ -1583,7 +1583,7 @@ test("v4.5.3 runMaintainCycle supports zero-mutation dry-run, closed-loop mainte
       targetMaxReads: 3750
     });
     assert.equal(liveReport.status, "maintained");
-    assert.equal(liveReport.version, "4.5.4");
+    assert.equal(liveReport.version, "4.5.5");
     assert.equal(liveReport.forceViewLinks, false);
     assert.equal(liveReport.lockReleased, true);
     assert.equal(liveReport.steps.selfLoops.status, "clean");
@@ -1834,7 +1834,7 @@ test("v4.5.3 pickAnchorForIsolatedNode and runBeautify skip viewOnlyUnlinked by 
     },
     rebuildSnapshotFn: async () => { rebuildCalls += 1; }
   });
-  assert.equal(noOpReport.version, "4.5.4");
+  assert.equal(noOpReport.version, "4.5.5");
   assert.equal(noOpReport.forceViewLinks, false);
   assert.equal(noOpReport.trulyIsolatedViewCount, 0);
   assert.equal(noOpReport.viewOnlyUnlinkedCount, 1);
@@ -2055,4 +2055,80 @@ test("v4.5.4 runVerifyJson separates fromSnapshot top-500 overview from inventor
   assert.equal(reportB.invariants.budgetSource, "snapshot");
   assert.equal(reportB.invariants.budgetExhausted, false);
   assert.equal(typeof clearSnapshotStaleControl, "function");
+});
+
+test("v4.5.5 applyDistContentPatches patches all 5 updated 0.9.40 anchors, preserves nameSession, is idempotent, and recognizes mem:graph:coverage", () => {
+  assert.equal(isGraphScope("mem:graph:coverage"), true);
+
+  const raw0940 = [
+    "function parseTemporalGraphXml(response, observationIds) {",
+    '\tconst xml = answerText(response, "temporal_graph");',
+    "\tconst nodes = [];",
+    "\tconst edges = [];",
+    "\tconst now = (/* @__PURE__ */ new Date()).toISOString();",
+    '\tconst entityRegex = /<entity\\s+type="([^"]+)"\\s+name="([^"]+)"[^>]*>([\\s\\S]*?)<\\/entity>/g;',
+    "\tlet match;",
+    "\twhile ((match = entityRegex.exec(xml)) !== null) {",
+    "\t\tconst type = match[1];",
+    "\t\tconst name = match[2];",
+    "\t\tconst propsBlock = match[3];",
+    "\t\tconst properties = {};",
+    "\t\tconst aliases = [];",
+    '\t\tconst propRegex = /<property\\s+key="([^"]+)">([^<]*)<\\/property>/g;',
+    "\t\tlet propMatch;",
+    "\t\twhile ((propMatch = propRegex.exec(propsBlock)) !== null) properties[propMatch[1]] = propMatch[2];",
+    '\t\tconst aliasRegex = /<alias>([^<]+)<\\/alias>/g;',
+    "\t\twhile ((propMatch = aliasRegex.exec(propsBlock)) !== null) aliases.push(propMatch[1]);",
+    "\t}",
+    '\tconst relRegex = /<relationship\\s+type="([^"]+)"\\s+source="([^"]+)"\\s+target="([^"]+)"\\s+weight="([^"]+)"(?:\\s+valid_from="([^"]*)")?(?:\\s+valid_to="([^"]*)")?[^>]*>([\\s\\S]*?)<\\/relationship>/g;',
+    "\twhile ((match = relRegex.exec(xml)) !== null) {",
+    "\t\tconst type = match[1];",
+    "\t\tconst sourceName = match[2];",
+    "\t\tconst targetName = match[3];",
+    "\t}",
+    "}",
+    "async function extractBatch(kv, observations, prompt, hardDeadline) {",
+    "\t\tif (prompt !== void 0) try {",
+    "\t\t\tconst parsed = await llmPass(prompt, obsIds, hardDeadline);",
+    "\t\t\tnodes = nodes.concat(parsed.nodes);",
+    "\t\t\tedges = edges.concat(parsed.edges);",
+    "\t\t\toutcome = \"llm\";",
+    "\t\t} catch (err) {}",
+    "\t\tawait recordAudit(kv, \"observe\", \"mem::graph-extract\", obsIds, {",
+    "\t\t\tnodesExtracted: counts.nodes,",
+    "\t\t\tedgesExtracted: counts.edges",
+    "\t\t});",
+    "}",
+    '\tsdk.registerFunction("mem::graph-extract", async (data) => {',
+    "\t\tif (Array.isArray(data?.observations) && data.observations.length > 0) return extractAll(await pinGraphState(state), data.observations.map(withCleanFields), {});",
+    '\t\tif (typeof data?.sessionId === "string" && data.sessionId) return extractSession(data.sessionId, {});',
+    "\t});",
+    '\t\tfireVoid("mem::graph-extract", { sessionId: data.sessionId });',
+    "\t\ttry {",
+    "\t\t\tawait nameSession(kv, data.sessionId);"
+  ].join("\n");
+
+  const pass1 = applyDistContentPatches(raw0940);
+  assert.equal(pass1.changed, true);
+  assert.equal(pass1.filePatches.parseTemporalXmlDecode, "patched_temporal_xml_entity_decode");
+  assert.equal(pass1.filePatches.graphExtractLockGuard, "patched_graph_extract_lock");
+  assert.equal(pass1.filePatches.llmNoOrphans, "patched_llm_no_orphans");
+  assert.equal(pass1.filePatches.graphExtractAuditCap, "patched_graph_extract_audit_cap_32");
+  assert.equal(pass1.filePatches.sessionStoppedWatermark, "patched_session_stopped_watermark");
+
+  assert.ok(pass1.content.includes('const xml = answerText(response, "temporal_graph");'));
+  assert.ok(pass1.content.includes("const decodeTemporalXml = (raw) => {"));
+  assert.ok(pass1.content.includes("skipped: \"maintenance_locked\""));
+  assert.ok(pass1.content.includes("const isDirectXmlBatch ="));
+  assert.ok(pass1.content.includes("obsIds.slice(-32)"));
+  assert.ok(pass1.content.includes("totalObsCount: obsIds.length"));
+  assert.ok(pass1.content.includes("await nameSession(kv, data.sessionId);"));
+
+  const pass2 = applyDistContentPatches(pass1.content);
+  assert.equal(pass2.changed, false);
+  assert.equal(pass2.filePatches.parseTemporalXmlDecode, "already_patched");
+  assert.equal(pass2.filePatches.graphExtractLockGuard, "already_patched");
+  assert.equal(pass2.filePatches.llmNoOrphans, "already_patched");
+  assert.equal(pass2.filePatches.graphExtractAuditCap, "already_patched");
+  assert.equal(pass2.filePatches.sessionStoppedWatermark, "already_patched");
 });

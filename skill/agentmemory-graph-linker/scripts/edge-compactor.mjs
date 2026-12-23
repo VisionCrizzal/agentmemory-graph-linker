@@ -681,6 +681,7 @@ export function buildGraphSnapshotPayload(nodes = [], edges = [], options = {}) 
     topNodes: ranked,
     topEdges,
     topDegrees,
+    selfLinksExcluded: true,
     stats: {
       totalNodes,
       totalEdges,

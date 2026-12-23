@@ -1,4 +1,4 @@
-# AgentMemory Knowledge Graph Linker, Semantic Planner, Edge Compactor & Smart AI Router (v4.5.4)
+# AgentMemory Knowledge Graph Linker, Semantic Planner, Edge Compactor & Smart AI Router (v4.5.5)
 
 [![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](./LICENSE)
 [![Companion for AgentMemory](https://img.shields.io/badge/Companion%20For-rohitg00%2Fagentmemory-blue.svg)](https://github.com/rohitg00/agentmemory)
@@ -8,17 +8,17 @@
 > [!IMPORTANT]
 > **Yêu cầu hệ sinh thái / Điều kiện tiên quyết:**
 > Bộ công cụ này là skill bổ trợ thiết kế đặc thù cho dự án mã nguồn mở **[AgentMemory (`rohitg00/agentmemory`)](https://github.com/rohitg00/agentmemory)**.
-> Skill tương tác trực tiếp với daemon `@agentmemory/agentmemory` (`0.9.35–0.9.39`, `iii 0.25.1`), kết nối WebSocket (`ws://127.0.0.1:49134`) và đồ thị tri thức (`http://localhost:3113/#graph`). Máy cần cài đặt và chạy [AgentMemory](https://github.com/rohitg00/agentmemory) trước khi sử dụng.
+> Skill tương tác trực tiếp với daemon `@agentmemory/agentmemory` (`0.9.35–0.9.40`, `iii 0.25.1`), kết nối WebSocket (`ws://127.0.0.1:49134`) và đồ thị tri thức (`http://localhost:3113/#graph`). Máy cần cài đặt và chạy [AgentMemory](https://github.com/rohitg00/agentmemory) trước khi sử dụng.
 
-Bộ công cụ **Hybrid Neuro-Symbolic Antigravity Skill (`agentmemory-graph-linker` v4.5.4)** kèm **Task-Aware Smart AI Router (v4.4)** tối ưu cho **Gemini Helium & Gemini 4 Hydrogen** trên `@agentmemory/agentmemory@0.9.35–0.9.39` (64-shard nén gọn `schema: 5` + tương thích ngược `schema: 2/3/4`): bổ sung chu trình bảo trì khép kín **`--maintain`** (`--dedup -> --clean-self-loops -> --auto-safe -> beautify chỉ nối node cô lập thật`), tách bạch snapshot overview `fromSnapshot: true` với kiểm tra ngân sách `overview: false` + dọn cờ `snapshotStale` cho `0.9.39`, chốt chặn an toàn bằng code (`evaluateMergeSafetyGuard`, bảo vệ nút tồn tại trong `--apply-temporal`, tách `function`/`file`/`library` khỏi auto-safe số nhiều), bỏ ép nối bừa `uses` `w=0.9` trong `runBeautify`, tách `viewOnlyUnlinked` khỏi `trulyIsolated` trong `--verify-json [--strict]`, nén cạnh `--simulate-budget` / `--compact-edges --global` và xóa tombstone 64 shard (`--reclaim-dead`).
+Bộ công cụ **Hybrid Neuro-Symbolic Antigravity Skill (`agentmemory-graph-linker` v4.5.5)** kèm **Task-Aware Smart AI Router (v4.4)** tối ưu cho **Gemini Helium & Gemini 4 Hydrogen** trên `@agentmemory/agentmemory@0.9.35–0.9.40` (64-shard nén gọn `schema: 5` + tương thích ngược `schema: 2/3/4`): hỗ trợ theo dõi độ phủ `mem:graph:coverage` & `selfLinksExcluded` của `0.9.40`, cập nhật đủ 5 điểm vá `dist` mới, bổ sung chu trình bảo trì khép kín **`--maintain`** (`--dedup -> --clean-self-loops -> --auto-safe -> beautify chỉ nối node cô lập thật`), tách bạch snapshot overview `fromSnapshot: true` với kiểm tra ngân sách `overview: false` + dọn cờ `snapshotStale`, chốt chặn an toàn bằng code (`evaluateMergeSafetyGuard`, bảo vệ nút tồn tại trong `--apply-temporal`, tách `function`/`file`/`library` khỏi auto-safe số nhiều), bỏ ép nối bừa `uses` `w=0.9` trong `runBeautify`, tách `viewOnlyUnlinked` khỏi `trulyIsolated` trong `--verify-json [--strict]`, nén cạnh `--simulate-budget` / `--compact-edges --global` và xóa tombstone 64 shard (`--reclaim-dead`).
 
 ---
 
-## ✨ Tính năng nổi bật (v4.5.4)
+## ✨ Tính năng nổi bật (v4.5.5)
 
 1. **Chu Trình Bảo Trì Khép Kín (`--maintain`) & Cổng Kiểm Định Trung Thực (`--verify-json [--strict]`)**:
    - `--maintain [--dry-run] [--compact-graveyard --graveyard-days N] [--target-reads 3750] [--force-view-links] [--full]` chạy quy trình có khóa an toàn: vá `dist` -> khóa tạm -> `--dedup` -> `--clean-self-loops` (`removeSelfLoopEdges`) -> gộp `--auto-safe` -> `runBeautify` có chọn lọc (chỉ chạy khi còn node `globalDeg === 0` trừ khi truyền `--force-view-links`) -> nén cạnh nếu vượt ngân sách -> `--reclaim-dead` -> nén Cold Graveyard -> nhả khóa trong `finally` -> `--verify-json --strict`.
-   - `--verify-json [--strict]` tách riêng `trulyIsolatedViewCount` với `viewOnlyUnlinkedCount`, kiểm tra thêm `selfLoopCount === 0` (`checks.noSelfLoops`), tách bạch tổng quan `fromSnapshot: true` của `0.9.39` với ngân sách đọc trang inventory (`overview: false`), xuất JSON (`status: "verified" | "failed"`, `version: "4.5.4"`) và đạt chuẩn khi mọi bất biến & ngân sách đọc (`4096`) hợp lệ.
+   - `--verify-json [--strict]` tách riêng `trulyIsolatedViewCount` với `viewOnlyUnlinkedCount`, kiểm tra thêm `selfLoopCount === 0` (`checks.noSelfLoops`), tách bạch tổng quan `fromSnapshot: true` với ngân sách đọc trang inventory (`overview: false`), xuất JSON (`status: "verified" | "failed"`, `version: "4.5.5"`) và đạt chuẩn khi mọi bất biến & ngân sách đọc (`4096`) hợp lệ.
 2. **Mô Phỏng Ngân Sách Đọc & Nén Cạnh Trang/Toàn Cục (`--simulate-budget` & `--compact-edges [--global]`)**:
    - Tính toán chi phí đọc KV theo giới hạn `maxReads: 4096` (`8MB`), hỗ trợ `--global` để mô phỏng và dọn các cạnh heuristic `related_to` (`weight <= 0.45`) dư thừa trên các hub cũ ngoài trang top-500 vào `graveyard.jsonl` (`estimatedKvRecordsFreed`, mặc định dry-run; truyền `--apply` để thực thi).
    - Bảo vệ tuyệt đối `minDegree >= 2` và giữ nguyên các cạnh ngữ nghĩa mạnh (`fixes`, `depends_on`, `imports`, `modifies`, `uses` hoặc `weight >= 0.8`).
@@ -46,15 +46,15 @@ agentmemory-graph-linker/
 ├── LICENSE                                        # Giấy phép mã nguồn mở MIT
 ├── README.md                                      # Tài liệu tiếng Anh (Mặc định)
 ├── README-VN.md                                   # Tài liệu tiếng Việt
-├── install.sh                                     # Script cài đặt tự động & vá hệ thống v4.5.4 (hỗ trợ --no-restart)
+├── install.sh                                     # Script cài đặt tự động & vá hệ thống v4.5.5 (hỗ trợ --no-restart)
 ├── skill/
 │   └── agentmemory-graph-linker/
-│       ├── SKILL.md                               # Skill 2-Rail cho Gemini Helium & Hydrogen (v4.5.4)
+│       ├── SKILL.md                               # Skill 2-Rail cho Gemini Helium & Hydrogen (v4.5.5)
 │       ├── REFERENCE.md                           # Chi tiết ngân sách 4096, 5 tầng KV, schema 5/3/2, guardrail & changelog
 │       └── scripts/
-│           ├── graph-linker.mjs                   # CLI thực thi, --maintain, --clean-self-loops & verify gate (v4.5.4)
+│           ├── graph-linker.mjs                   # CLI thực thi, --maintain, --clean-self-loops & verify gate (v4.5.5)
 │           ├── edge-compactor.mjs                 # Mô phỏng ngân sách đọc & nén cạnh trang/toàn cục an toàn
-│           └── semantic-planner.mjs               # Chấm điểm đồng nghĩa có chốt chặn, gộp alias & bi-temporal (v4.5.4)
+│           └── semantic-planner.mjs               # Chấm điểm đồng nghĩa có chốt chặn, gộp alias & bi-temporal (v4.5.5)
 ├── router/
 │   ├── smart-router.mjs                           # 12-Tier Task-Aware Smart AI Router v4.4 (đọc key từ ~/.agentmemory/.env)
 │   └── com.agentmemory.smartrouter.plist.example  # Mẫu LaunchAgent tự chạy ngầm trên macOS
@@ -132,6 +132,8 @@ node "$SCRIPT" --verify-json --strict
 
 ## 📋 Changelog (Lịch sử phiên bản)
 
+- **v4.5.5 (2026-12-24)**:
+  - **Tương thích `@agentmemory/agentmemory@0.9.40` (Cập nhật 5 mẫu vá `dist`, `mem:graph:coverage` & `selfLinksExcluded`)**: Cập nhật 5 anchor trong `applyDistContentPatches` cho `0.9.40` (`parseTemporalGraphXml` qua `answerText`, khóa `mem::graph-extract` nhận `{ observations | sessionId }`, lọc orphan ở `extractBatch` `llmPass`, giới hạn `obsIds.slice(-32)` ở audit `counts.nodes`/`counts.edges`, và bọc khóa `event::session::stopped` tôn trọng `mem:graph:coverage` + giữ nguyên `await nameSession`); thêm `mem:graph:coverage` vào `GRAPH_SCOPES` / `isGraphScope`, gắn `selfLinksExcluded: true` trong `buildGraphSnapshotPayload`, nâng `VERSION` / `PLANNER_VERSION` lên `"4.5.5"` (`53/53` unit test pass).
 - **v4.5.4 (2026-12-21)**:
   - **Tương thích `@agentmemory/agentmemory@0.9.39` (Tổng quan Top-500 Snapshot, Dọn cờ `snapshotStale` & Fallback `--rebuild-snapshot`)**: Cập nhật `queryGraph`, `resolveGraphInputs`, `runVerifyJson`, `runMaintainCycle` và `buildSemanticLinkBatch` để đo ngân sách `GraphIndexReader` trên trang inventory (`overview: false`) thay vì nhầm sang 500 hub `fromSnapshot: true` của `0.9.39`; bổ sung `clearSnapshotStaleControl` và cơ chế dự phòng `rebuildSnapshotFromKv` (`--rebuild-snapshot`) chạy ngoài daemon mỗi khi `mem::graph-snapshot-rebuild` vượt ngưỡng timeout `6000ms` hoặc trần `25.000` node, giúp giao diện luôn hiển thị đúng Top 500 kết nối (`fromSnapshot: true`).
   - **Cập nhật mẫu vá `dist` cho `0.9.39` (`applyDistContentPatches`)**: Mở rộng `maxReads4096` vá luôn `const budget = { maxReads: 2048, ... }` và `createGraphIndexReader(kv, ...)` lên `4096` / `8 MiB`; cập nhật mẫu `event::session::stopped` giữ nguyên `await nameSession(kv, data.sessionId);`; nâng `VERSION` / `PLANNER_VERSION` lên `"4.5.4"` (`52/52` unit test pass).

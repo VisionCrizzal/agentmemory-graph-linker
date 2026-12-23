@@ -446,6 +446,7 @@ test("v4.5.4 buildGraphSnapshotPayload & rebuildSnapshotFromKv recover from daem
   const payload = buildGraphSnapshotPayload(nodes, edges, { control, topLimit: 2 });
   assert.equal(payload.version, 1);
   assert.equal(payload.dirty, false);
+  assert.equal(payload.selfLinksExcluded, true);
   assert.equal(payload.stats.totalNodes, 3);
   assert.equal(payload.stats.totalEdges, 2);
   assert.equal(payload.topNodes.length, 2);
@@ -471,6 +472,7 @@ test("v4.5.4 buildGraphSnapshotPayload & rebuildSnapshotFromKv recover from daem
   const storedSnap = await engine.kvGet("mem:graph:snapshot", "current");
   assert.equal(storedSnap.version, 1);
   assert.equal(storedSnap.dirty, false);
+  assert.equal(storedSnap.selfLinksExcluded, true);
   assert.equal(storedSnap.stats.totalNodes, 3);
   assert.equal(storedSnap.stats.totalEdges, 2);
   assert.equal(storedSnap.topNodes.length, 3);

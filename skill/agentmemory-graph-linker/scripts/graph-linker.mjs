@@ -1,6 +1,6 @@
 #!/usr/bin/env node
 /**
- * AgentMemory Knowledge Graph Linker, Beautifier, Cleaner, Deduplicator & Healer (v4.5.4)
+ * AgentMemory Knowledge Graph Linker, Beautifier, Cleaner, Deduplicator & Healer (v4.5.5)
  * Hybrid Neuro-Symbolic / Verification-First & Token-Efficient Graph Toolkit for Antigravity
  *
  * Usage:
@@ -58,7 +58,7 @@ import {
   runApplyAndCompactCycle
 } from "./semantic-planner.mjs";
 
-const VERSION = "4.5.4";
+const VERSION = "4.5.5";
 
 const USAGE_TEXT = `AgentMemory Graph Linker v${VERSION}
 Usage:
@@ -236,6 +236,7 @@ const GRAPH_SCOPES = new Set([
   "mem:graph:edge-key",
   "mem:graph:node-degree",
   "mem:graph:membership",
+  "mem:graph:coverage",
   "mem:graph:retrieval-control",
   "mem:graph:retrieval-data",
   "mem:graph:index-migration",
@@ -3191,7 +3192,7 @@ function applyDistContentPatches(rawContent) {
     filePatches.parseAttrsXmlDecode = "already_patched";
   }
 
-  // 3. parseTemporalGraphXml XML entity decoding (0.9.33 does not pass attributes through parseAttrs)
+  // 3. parseTemporalGraphXml XML entity decoding (0.9.35–0.9.39 & 0.9.40+ answerText wrapper)
   const rawTemporalHead = [
     "function parseTemporalGraphXml(xml, observationIds) {",
     "\tconst nodes = [];",
@@ -3211,8 +3212,27 @@ function applyDistContentPatches(rawContent) {
     '\t\tconst aliasRegex = /<alias>([^<]+)<\\/alias>/g;',
     "\t\twhile ((propMatch = aliasRegex.exec(propsBlock)) !== null) aliases.push(propMatch[1]);"
   ].join("\n");
-  const patchedTemporalHead = [
-    "function parseTemporalGraphXml(xml, observationIds) {",
+  const rawTemporalHead0940 = [
+    "function parseTemporalGraphXml(response, observationIds) {",
+    '\tconst xml = answerText(response, "temporal_graph");',
+    "\tconst nodes = [];",
+    "\tconst edges = [];",
+    "\tconst now = (/* @__PURE__ */ new Date()).toISOString();",
+    '\tconst entityRegex = /<entity\\s+type="([^"]+)"\\s+name="([^"]+)"[^>]*>([\\s\\S]*?)<\\/entity>/g;',
+    "\tlet match;",
+    "\twhile ((match = entityRegex.exec(xml)) !== null) {",
+    "\t\tconst type = match[1];",
+    "\t\tconst name = match[2];",
+    "\t\tconst propsBlock = match[3];",
+    "\t\tconst properties = {};",
+    "\t\tconst aliases = [];",
+    '\t\tconst propRegex = /<property\\s+key="([^"]+)">([^<]*)<\\/property>/g;',
+    "\t\tlet propMatch;",
+    "\t\twhile ((propMatch = propRegex.exec(propsBlock)) !== null) properties[propMatch[1]] = propMatch[2];",
+    '\t\tconst aliasRegex = /<alias>([^<]+)<\\/alias>/g;',
+    "\t\twhile ((propMatch = aliasRegex.exec(propsBlock)) !== null) aliases.push(propMatch[1]);"
+  ].join("\n");
+  const patchedTemporalBody = [
     "\tconst decodeTemporalXml = (raw) => {",
     '\t\tlet v = String(raw ?? "");',
     "\t\tfor (let i = 0; i < 8; i++) {",
@@ -3238,6 +3258,15 @@ function applyDistContentPatches(rawContent) {
     "\t\twhile ((propMatch = propRegex.exec(propsBlock)) !== null) properties[decodeTemporalXml(propMatch[1])] = decodeTemporalXml(propMatch[2]);",
     '\t\tconst aliasRegex = /<alias>([^<]+)<\\/alias>/g;',
     "\t\twhile ((propMatch = aliasRegex.exec(propsBlock)) !== null) aliases.push(decodeTemporalXml(propMatch[1]));"
+  ];
+  const patchedTemporalHead = [
+    "function parseTemporalGraphXml(xml, observationIds) {",
+    ...patchedTemporalBody
+  ].join("\n");
+  const patchedTemporalHead0940 = [
+    "function parseTemporalGraphXml(response, observationIds) {",
+    '\tconst xml = answerText(response, "temporal_graph");',
+    ...patchedTemporalBody
   ].join("\n");
   const rawTemporalRelHead = [
     '\tconst relRegex = /<relationship\\s+type="([^"]+)"\\s+source="([^"]+)"\\s+target="([^"]+)"\\s+weight="([^"]+)"(?:\\s+valid_from="([^"]*)")?(?:\\s+valid_to="([^"]*)")?[^>]*>([\\s\\S]*?)<\\/relationship>/g;',
@@ -3255,6 +3284,11 @@ function applyDistContentPatches(rawContent) {
   ].join("\n");
 
   let temporalPatched = false;
+  if (content.includes(rawTemporalHead0940)) {
+    content = content.split(rawTemporalHead0940).join(patchedTemporalHead0940);
+    temporalPatched = true;
+    changed = true;
+  }
   if (content.includes(rawTemporalHead)) {
     content = content.split(rawTemporalHead).join(patchedTemporalHead);
     temporalPatched = true;
@@ -3330,9 +3364,14 @@ function applyDistContentPatches(rawContent) {
     filePatches.heuristicEdgeCap4 = "already_patched";
   }
 
-  // 7. Dual-path maintenance.lock guard in mem::graph-extract (checks both AGENTMEMORY_DATA_DIR & ~/.agentmemory)
+  // 7. Dual-path maintenance.lock guard in mem::graph-extract (0.9.35–0.9.39 & 0.9.40+ observations/sessionId)
   const rawGraphExtractPrefix =
     '\tsdk.registerFunction("mem::graph-extract", async (data) => {\n\t\tconst kv = await pinGraphState(state);\n\t\tif (!data.observations || data.observations.length === 0) return {\n\t\t\tsuccess: false,\n\t\t\terror: "No observations provided"\n\t\t};';
+  const rawGraphExtractPrefix0940 = [
+    '\tsdk.registerFunction("mem::graph-extract", async (data) => {',
+    "\t\tif (Array.isArray(data?.observations) && data.observations.length > 0) return extractAll(await pinGraphState(state), data.observations.map(withCleanFields), {});",
+    '\t\tif (typeof data?.sessionId === "string" && data.sessionId) return extractSession(data.sessionId, {});'
+  ].join("\n");
   const v41GraphExtractLockGuard = [
     '\t\tconst isDirectXml = data.observations.some((o) => o && o.title === "DIRECT_GRAPH_XML");',
     '\t\tconst lockFile = join(process.env["AGENTMEMORY_DATA_DIR"] || join(homedir(), ".agentmemory"), "maintenance.lock");',
@@ -3344,10 +3383,23 @@ function applyDistContentPatches(rawContent) {
     '\t\tconst homeLockFile = join(homedir(), ".agentmemory", "maintenance.lock");',
     '\t\tif (!isDirectXml && (existsSync(lockFile) || existsSync(homeLockFile))) return { success: true, nodesAdded: 0, edgesAdded: 0, skipped: "maintenance_locked" };'
   ].join("\n");
+  const v455GraphExtract0940Patched = [
+    '\tsdk.registerFunction("mem::graph-extract", async (data) => {',
+    '\t\tconst isDirectXml = Array.isArray(data?.observations) && data.observations.some((o) => o && o.title === "DIRECT_GRAPH_XML");',
+    '\t\tconst lockFile = join(process.env["AGENTMEMORY_DATA_DIR"] || join(homedir(), ".agentmemory"), "maintenance.lock");',
+    '\t\tconst homeLockFile = join(homedir(), ".agentmemory", "maintenance.lock");',
+    '\t\tif (!isDirectXml && (existsSync(lockFile) || existsSync(homeLockFile))) return { success: true, nodesAdded: 0, edgesAdded: 0, batches: 0, failedBatches: 0, remaining: 0, llm: false, skipped: "maintenance_locked" };',
+    "\t\tif (Array.isArray(data?.observations) && data.observations.length > 0) return extractAll(await pinGraphState(state), data.observations.map(withCleanFields), {});",
+    '\t\tif (typeof data?.sessionId === "string" && data.sessionId) return extractSession(data.sessionId, {});'
+  ].join("\n");
 
   if (content.includes(v41GraphExtractLockGuard)) {
     content = content.split(v41GraphExtractLockGuard).join(v43GraphExtractLockGuard);
     filePatches.graphExtractLockGuard = "upgraded_graph_extract_lock_dual_path";
+    changed = true;
+  } else if (content.includes(rawGraphExtractPrefix0940) && !content.includes("isDirectXml")) {
+    content = content.split(rawGraphExtractPrefix0940).join(v455GraphExtract0940Patched);
+    filePatches.graphExtractLockGuard = "patched_graph_extract_lock";
     changed = true;
   } else if (content.includes(rawGraphExtractPrefix) && !content.includes("isDirectXml")) {
     content = content
@@ -3362,7 +3414,7 @@ function applyDistContentPatches(rawContent) {
     filePatches.graphExtractLockGuard = "already_patched";
   }
 
-  // 8. Drop auto-extracted isolated degree-0 nodes from parseGraphXml unless DIRECT_GRAPH_XML
+  // 8. Drop auto-extracted isolated degree-0 nodes from LLM graph XML unless DIRECT_GRAPH_XML
   const rawParseXmlConcat =
     '\t\t\t\tconst parsed = parseGraphXml(await provider.compress(GRAPH_EXTRACTION_SYSTEM, prompt), obsIds);\n\t\t\t\tnodes = nodes.concat(parsed.nodes);\n\t\t\t\tedges = edges.concat(parsed.edges);';
   const patchedParseXmlConcat = [
@@ -3377,7 +3429,29 @@ function applyDistContentPatches(rawContent) {
     "\t\t\t\t\tedges = edges.concat(parsed.edges);",
     "\t\t\t\t}"
   ].join("\n");
-  if (content.includes(rawParseXmlConcat) && !content.includes("linkedParsedIds")) {
+  const rawParseXmlConcat0940 = [
+    "\t\t\tconst parsed = await llmPass(prompt, obsIds, hardDeadline);",
+    "\t\t\tnodes = nodes.concat(parsed.nodes);",
+    "\t\t\tedges = edges.concat(parsed.edges);"
+  ].join("\n");
+  const patchedParseXmlConcat0940 = [
+    "\t\t\tconst parsed = await llmPass(prompt, obsIds, hardDeadline);",
+    '\t\t\tconst isDirectXmlBatch = Array.isArray(observations) && observations.some((o) => o && o.title === "DIRECT_GRAPH_XML");',
+    "\t\t\tif (isDirectXmlBatch) {",
+    "\t\t\t\tnodes = nodes.concat(parsed.nodes);",
+    "\t\t\t\tedges = edges.concat(parsed.edges);",
+    "\t\t\t} else {",
+    "\t\t\t\tconst linkedParsedIds = new Set();",
+    "\t\t\t\tfor (const edge of parsed.edges) { linkedParsedIds.add(edge.sourceNodeId); linkedParsedIds.add(edge.targetNodeId); }",
+    "\t\t\t\tnodes = nodes.concat(parsed.nodes.filter((n) => linkedParsedIds.has(n.id)));",
+    "\t\t\t\tedges = edges.concat(parsed.edges);",
+    "\t\t\t}"
+  ].join("\n");
+  if (content.includes(rawParseXmlConcat0940) && !content.includes("linkedParsedIds")) {
+    content = content.split(rawParseXmlConcat0940).join(patchedParseXmlConcat0940);
+    filePatches.llmNoOrphans = "patched_llm_no_orphans";
+    changed = true;
+  } else if (content.includes(rawParseXmlConcat) && !content.includes("linkedParsedIds")) {
     content = content.split(rawParseXmlConcat).join(patchedParseXmlConcat);
     filePatches.llmNoOrphans = "patched_llm_no_orphans";
     changed = true;
@@ -3390,7 +3464,15 @@ function applyDistContentPatches(rawContent) {
     '\t\t\tawait recordAudit(kv, "observe", "mem::graph-extract", obsIds, {\n\t\t\t\tnodesExtracted: nodes.length,\n\t\t\t\tedgesExtracted: edges.length\n\t\t\t});';
   const patchedGraphExtractAudit =
     '\t\t\tawait recordAudit(kv, "observe", "mem::graph-extract", obsIds.slice(-32), {\n\t\t\t\tnodesExtracted: nodes.length,\n\t\t\t\tedgesExtracted: edges.length,\n\t\t\t\ttotalObsCount: obsIds.length\n\t\t\t});';
-  if (content.includes(rawGraphExtractAudit)) {
+  const rawGraphExtractAudit0940 =
+    '\t\tawait recordAudit(kv, "observe", "mem::graph-extract", obsIds, {\n\t\t\tnodesExtracted: counts.nodes,\n\t\t\tedgesExtracted: counts.edges\n\t\t});';
+  const patchedGraphExtractAudit0940 =
+    '\t\tawait recordAudit(kv, "observe", "mem::graph-extract", obsIds.slice(-32), {\n\t\t\tnodesExtracted: counts.nodes,\n\t\t\tedgesExtracted: counts.edges,\n\t\t\ttotalObsCount: obsIds.length\n\t\t});';
+  if (content.includes(rawGraphExtractAudit0940)) {
+    content = content.split(rawGraphExtractAudit0940).join(patchedGraphExtractAudit0940);
+    filePatches.graphExtractAuditCap = "patched_graph_extract_audit_cap_32";
+    changed = true;
+  } else if (content.includes(rawGraphExtractAudit)) {
     content = content.split(rawGraphExtractAudit).join(patchedGraphExtractAudit);
     filePatches.graphExtractAuditCap = "patched_graph_extract_audit_cap_32";
     changed = true;
@@ -3401,11 +3483,13 @@ function applyDistContentPatches(rawContent) {
     filePatches.graphExtractAuditCap = "already_patched";
   }
 
-  // 10. Dual-path maintenance.lock + session-stopped incremental watermark (graph_wm:<sessionId>)
+  // 10. Dual-path maintenance.lock in event::session::stopped (+ legacy graph_wm watermark for 0.9.35–0.9.39; 0.9.40+ uses native mem:graph:coverage)
   const rawSessionStopped =
     '\t\ttry {\n\t\t\tconst compressed = (await kv.list(KV.observations(data.sessionId))).filter((o) => o.title);\n\t\t\tif (compressed.length > 0) fireVoid("mem::graph-extract", { observations: compressed });\n\t\t} catch (err) {';
   const rawSessionStopped0939 =
     '\t\ttry {\n\t\t\tconst compressed = (await kv.list(KV.observations(data.sessionId))).filter((o) => o.title);\n\t\t\tif (compressed.length > 0) fireVoid("mem::graph-extract", { observations: compressed });\n\t\t\tawait nameSession(kv, data.sessionId);\n\t\t} catch (err) {';
+  const rawSessionStopped0940 =
+    '\t\tfireVoid("mem::graph-extract", { sessionId: data.sessionId });\n\t\ttry {\n\t\t\tawait nameSession(kv, data.sessionId);';
   const v41SessionStoppedHeader = [
     "\t\ttry {",
     '\t\t\tconst lockFile = join(process.env["AGENTMEMORY_DATA_DIR"] || join(homedir(), ".agentmemory"), "maintenance.lock");',
@@ -3443,10 +3527,25 @@ function applyDistContentPatches(rawContent) {
     "\t\t\tawait nameSession(kv, data.sessionId);",
     "\t\t} catch (err) {"
   ].join("\n");
+  const v455SessionStopped0940Full = [
+    "\t\t{",
+    '\t\t\tconst lockFile = join(process.env["AGENTMEMORY_DATA_DIR"] || join(homedir(), ".agentmemory"), "maintenance.lock");',
+    '\t\t\tconst homeLockFile = join(homedir(), ".agentmemory", "maintenance.lock");',
+    "\t\t\tif (!existsSync(lockFile) && !existsSync(homeLockFile)) {",
+    '\t\t\t\tfireVoid("mem::graph-extract", { sessionId: data.sessionId });',
+    "\t\t\t}",
+    "\t\t}",
+    "\t\ttry {",
+    "\t\t\tawait nameSession(kv, data.sessionId);"
+  ].join("\n");
 
   if (content.includes(v41SessionStoppedHeader)) {
     content = content.split(v41SessionStoppedHeader).join(v43SessionStoppedHeader);
     filePatches.sessionStoppedWatermark = "upgraded_session_stopped_watermark_dual_path";
+    changed = true;
+  } else if (content.includes(rawSessionStopped0940)) {
+    content = content.split(rawSessionStopped0940).join(v455SessionStopped0940Full);
+    filePatches.sessionStoppedWatermark = "patched_session_stopped_watermark";
     changed = true;
   } else if (content.includes(rawSessionStopped0939)) {
     content = content.split(rawSessionStopped0939).join(v454SessionStopped0939Full);
@@ -5532,7 +5631,7 @@ function evaluateVerifyInvariants(metrics, strict = false) {
 }
 
 /**
- * Non-destructive v4.5.4 verification gate (--verify-json [--strict]).
+ * Non-destructive v4.5.5 verification gate (--verify-json [--strict]).
  */
 async function runVerifyJson(deps = {}, options = {}) {
   const secret = deps.secret ?? getSecret();

@@ -1,4 +1,4 @@
-# AgentMemory Knowledge Graph Linker Reference (v4.5.4)
+# AgentMemory Knowledge Graph Linker Reference (v4.5.5)
 
 ## 1. The `maxReads: 4096` KV Budget Architecture
 
@@ -134,15 +134,15 @@ In AgentMemory, every node and edge lives across **5 synchronized KV layers** in
 ### Verification Gate (`--verify-json [--strict]`)
 `runVerifyJson` & `evaluateVerifyInvariants` run a non-destructive read-only sweep combining `POST /agentmemory/graph/query` (`limit: 500`), `GET /agentmemory/graph/index`, `GET /agentmemory/graph/stats`, `performGraphAudit`, `estimateSubgraphReadCost`, and `maintenance.lock` status:
 - Counts non-self-loop global degrees separately from `selfLoopCount` and splits `unlinkedCount` into `trulyIsolatedViewCount` (`nonSelfDeg === 0`) and `viewOnlyUnlinkedCount` (`nonSelfDeg >= 1`).
-- Returns `{ status: "verified" | "failed", version: "4.5.4", strict, invariants: { unlinkedCount, trulyIsolatedViewCount, viewOnlyUnlinkedCount, globalDeg0Count, selfLoopCount, incompleteRecords, auditReducible, truncated, pageTruncated, fromSnapshot, snapshotStale, budgetSource, budgetExhausted, estimatedReads, maxReads, headroomReads, maintenanceLockActive, coverage, indexState, indexReady, indexSchema, singleScopeBytes, viewNodes, viewEdges, totalStoreNodes, totalStoreEdges, ... }, checks: { viewLinked, noTrulyIsolatedInView, globalConnected, noSelfLoops, indexComplete, auditClean, untruncated, budgetWithinLimit, strictBudgetOk, indexReady, maintenanceUnlocked } }`.
+- Returns `{ status: "verified" | "failed", version: "4.5.5", strict, invariants: { unlinkedCount, trulyIsolatedViewCount, viewOnlyUnlinkedCount, globalDeg0Count, selfLoopCount, incompleteRecords, auditReducible, truncated, pageTruncated, fromSnapshot, snapshotStale, budgetSource, budgetExhausted, estimatedReads, maxReads, headroomReads, maintenanceLockActive, coverage, indexState, indexReady, indexSchema, singleScopeBytes, viewNodes, viewEdges, totalStoreNodes, totalStoreEdges, ... }, checks: { viewLinked, noTrulyIsolatedInView, globalConnected, noSelfLoops, indexComplete, auditClean, untruncated, budgetWithinLimit, strictBudgetOk, indexReady, maintenanceUnlocked } }`.
 - Exits `0` iff `trulyIsolatedViewCount === 0 && globalDeg0Count === 0 && selfLoopCount === 0 && incompleteRecords === 0 && auditReducible === 0 && (!strict || !budgetExhausted)` (keeps legacy `viewLinked` fallback when `trulyIsolatedViewCount` is omitted); otherwise exits `1`.
 - Note on `@agentmemory/agentmemory` pagination, `0.9.39` snapshot overview, and read budget: on `0.9.39+`, unfiltered `POST /agentmemory/graph/query { limit: 500 }` returns `fromSnapshot: true` (top-500 ranked hubs in O(1) snapshot reads). `runVerifyJson` and `edge-compactor.mjs` explicitly probe `{ limit: 500, overview: false }` to measure `GraphIndexReader` `4096`-read budget on the inventory page (`budgetSource: "inventory_page"`), preventing top-500 snapshot hubs from false-failing `--strict` or triggering unintended hub compaction.
 
 ---
 
-## 7. Real `iii-engine` RAM, `0.9.35–0.9.39` Compatibility & Extraction Optimization (`--optimize-ram`, `--reclaim-dead`, `--heal`)
+## 7. Real `iii-engine` RAM, `0.9.35–0.9.40` Compatibility & Extraction Optimization (`--optimize-ram`, `--reclaim-dead`, `--heal`)
 
-Why AgentMemory grows in RAM/disk and drops frames on `@agentmemory/agentmemory@0.9.35–0.9.39` (`iii 0.25.1`):
+Why AgentMemory grows in RAM/disk and drops frames on `@agentmemory/agentmemory@0.9.35–0.9.40` (`iii 0.25.1`):
 - `state_store.db` is loaded completely into `state-0.22.22` worker RAM (~4x JSON-to-Rust expansion). Deleting nodes/edges historically overwrote `record:*` with tombstones and retained empty posting roots.
 - `worker-compose.yaml` sets `AGENTMEMORY_DATA_DIR=~/Library/Application Support/agentmemory`, while `graph-linker` / `smart-router` write `~/.agentmemory/maintenance.lock`.
 - `state::list_keys` on unsharded legacy `schema: 2` retrieval data exceeded the 64 MiB (`67108864` byte) `iii` WebSocket limit (`schema: 3` sharded retrieval data across 64 scopes, and `schema: 5` further compacts digests, inline postings, and derived record postings).
@@ -150,10 +150,10 @@ Why AgentMemory grows in RAM/disk and drops frames on `@agentmemory/agentmemory@
 `node graph-linker.mjs --optimize-ram` / `--heal` / `--reclaim-dead`:
 1. Tunes `~/.agentmemory/.env` with **`MAX_OBS_PER_SESSION=0`** (unlimited observations per session, preventing dead-letter drops) and `AGENTMEMORY_CAPTURE_OUTPUT_MAX=3500`.
 2. Patches `dist/*.mjs` across all 10 runtime anchors via `applyDistContentPatches`:
-   - `maxReads: 4096` (`8MB`) across inline `state`/`kv` readers AND `0.9.39` `const budget` blocks, `parseAttrs` XML decoding, AND `parseTemporalGraphXml` XML attribute/property decoding.
-   - **`MAX_HEURISTIC_EDGES_PER_OBS = 4`** (reduced from `12`) and **`mem::graph-extract` `obsIds.slice(-32)`** audit target cap.
-   - **Dual-path `maintenance.lock` guards** checking both `AGENTMEMORY_DATA_DIR/maintenance.lock` and `~/.agentmemory/maintenance.lock` in `mem::graph-extract` and `event::session::stopped` (`graph_wm:<sessionId>`, preserving `0.9.39` `await nameSession(kv, data.sessionId)`).
-   - **`extractGraphHeuristics` & `mem::graph-extract` noise/orphan guard**: Normalizes NFKC + Unicode hyphens, drops scratch paths & unmapped CJK, and filters degree-0 orphan nodes unless `isDirectXml || allowIsolated === true`.
+   - `maxReads: 4096` (`8MB`) across inline `state`/`kv` readers AND `const budget` blocks, `parseAttrs` XML decoding, AND `parseTemporalGraphXml` (`answerText` wrapper on `0.9.40+`) XML attribute/property decoding.
+   - **`MAX_HEURISTIC_EDGES_PER_OBS = 4`** (reduced from `12`) and **`mem::graph-extract` `obsIds.slice(-32)`** audit target cap (`extractBatch` `counts.nodes`/`counts.edges` on `0.9.40+`).
+   - **Dual-path `maintenance.lock` guards** checking both `AGENTMEMORY_DATA_DIR/maintenance.lock` and `~/.agentmemory/maintenance.lock` in `mem::graph-extract` (`{ observations | sessionId }` on `0.9.40+`) and `event::session::stopped` (honoring native `mem:graph:coverage` and preserving `await nameSession(kv, data.sessionId)`).
+   - **`extractGraphHeuristics` & `extractBatch` `llmPass` noise/orphan guard**: Normalizes NFKC + Unicode hyphens, drops scratch paths & unmapped CJK, and filters degree-0 orphan nodes unless `DIRECT_GRAPH_XML`.
 3. `createApplyRetrievalRecord` uses `kvDelete` on deleted records (`input === null`) and prunes empty roots (`compact` schema 4/5 deletes any root at `count === 0`, while schema <= 3 preserves empty inventory roots), routing via `retrievalDataScope(control, key)` across schema 2 or 64-shard schema 3/4/5. `--reclaim-dead` uses `resolveRetrievalDataBinPaths` to discover schema 2 `.bin` or schema 3/4/5 `mem%3Agraph%3Aretrieval-data%3Ashard%3A00..3f.bin` snapshots (including `:generation:<uuid>` suffixes), verifies every candidate live via `kvGet(scopeFor(key), key)` (`{ row: null }` tombstones with or without `.postings`), and sweeps orphaned `node-degree`/`name-index`/`edge-key` keys without calling `kvList` on retrieval data. `listScopeWithFallback` chunks `state::get` by key whenever `payload_too_large` occurs.
 
 ---
@@ -176,6 +176,10 @@ Additional v4.4 router hardening:
 ---
 
 ## 9. Changelog
+
+### v4.5.5 (2026-12-24) — `@agentmemory/agentmemory@0.9.40` Dist Patches, `mem:graph:coverage` & `selfLinksExcluded` Snapshots
+- **Updated `0.9.40` Dist Patch Anchors (`applyDistContentPatches`)**: Updated 5 anchors in `graph-linker.mjs` while keeping full `0.9.35–0.9.39` backward compatibility: `parseTemporalXmlDecode` (`answerText(response, "temporal_graph")` wrapper in `parseTemporalGraphXml`), `graphExtractLockGuard` (`mem::graph-extract` `{ observations | sessionId }` entry), `llmNoOrphans` (`extractBatch` `llmPass` orphan filter), `graphExtractAuditCap` (`obsIds.slice(-32)` around `counts.nodes`/`counts.edges`), and `sessionStoppedWatermark` (dual-path `maintenance.lock` wrapper around `fireVoid("mem::graph-extract", { sessionId: data.sessionId })` respecting native `mem:graph:coverage` and preserving `await nameSession(kv, data.sessionId)`).
+- **Schema & Snapshot Alignment (`graph-linker.mjs`, `edge-compactor.mjs`)**: Added `"mem:graph:coverage"` to `GRAPH_SCOPES` / `isGraphScope`, set `selfLinksExcluded: true` on `buildGraphSnapshotPayload` to match `0.9.40` snapshots 1-to-1, and bumped `VERSION` / `PLANNER_VERSION` to `"4.5.5"` (`53/53` unit tests passing).
 
 ### v4.5.4 (2026-12-21) — `@agentmemory/agentmemory@0.9.39` Snapshot-Overview Budget Safety, `snapshotStale` Clearing & Dist Patches
 - **Snapshot-Overview vs. Inventory Read-Budget Separation (`edge-compactor.mjs`, `graph-linker.mjs`, `semantic-planner.mjs`)**: Updated `queryGraph`, `resolveGraphInputs`, `runVerifyJson`, `runMaintainCycle`, and `buildSemanticLinkBatch` to pass `overview: false` when simulating/compacting the `GraphIndexReader` `4096`-read budget on `0.9.39+` (where default `{ limit: 500 }` returns `fromSnapshot: true` top-500 hubs with `degrees`), preventing false `--strict` failures and accidental top-hub compaction. Added `fromSnapshot`, `snapshotStale`, and `budgetSource` telemetry to `--verify-json` and `--status`, and guarded `--optimize-ram` boundary sweep against `globalDegrees[id] > 0`.
