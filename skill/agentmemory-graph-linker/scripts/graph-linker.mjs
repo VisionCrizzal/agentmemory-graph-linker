@@ -1,6 +1,6 @@
 #!/usr/bin/env node
 /**
- * AgentMemory Knowledge Graph Linker, Beautifier, Cleaner, Deduplicator & Healer (v4.5.7)
+ * AgentMemory Knowledge Graph Linker, Beautifier, Cleaner, Deduplicator & Healer (v4.7.0)
  * Hybrid Neuro-Symbolic / Verification-First & Token-Efficient Graph Toolkit for Antigravity
  *
  * Usage:
@@ -58,7 +58,7 @@ import {
   runApplyAndCompactCycle
 } from "./semantic-planner.mjs";
 
-const VERSION = "4.5.7";
+const VERSION = "4.7.0";
 
 const USAGE_TEXT = `AgentMemory Graph Linker v${VERSION}
 Usage:
@@ -113,6 +113,7 @@ function getLogPaths() {
     path.join(HOME, "Library", "Logs", "agentmemory.error.log"),
     path.join(HOME, "Library", "Logs", "agentmemory.log"),
     path.join(HOME, "Library", "Logs", "smart-router.log"),
+    path.join(HOME, "Library", "Logs", "agentmemory-watcher.error.log"),
     path.join(AGENTMEMORY_DIR, "compose-3111.log")
   ]);
 
@@ -1564,6 +1565,7 @@ function isTransientScratchNode(node) {
   if (
     nm.includes("/.system_generated/") ||
     nm.includes("/.user_uploaded/") ||
+    /\/\.gemini\/antigravity\/brain\/[0-9a-f-]{8,}\/scratch(?:\/|$)/i.test(nm) ||
     /^media_\d+_[0-9a-f]+\.[a-z0-9]+$/i.test(nm) ||
     /^task-\d+\.log$/i.test(nm) ||
     /^steps\/\d+\/output\.txt$/i.test(nm) ||
@@ -3352,15 +3354,22 @@ async function reclaimDeadRetrievalAndOrphanKeys(engine, options = {}) {
     return [];
   };
 
-  const [degKeys, nameKeys, edgeKeyKeys] = await Promise.all([
+  const [degKeys, nameKeys, edgeKeyKeys, migrationJob] = await Promise.all([
     listScopeKeys("mem:graph:node-degree"),
     listScopeKeys("mem:graph:name-index"),
-    listScopeKeys("mem:graph:edge-key")
+    listScopeKeys("mem:graph:edge-key"),
+    engine.kvGet("mem:graph:index-migration", "current").catch(() => null)
   ]);
 
   const orphanNodeDegrees = degKeys.filter((k) => !liveNodeIds.has(k));
   const orphanNameIndex = nameKeys.filter((k) => !expectedNameIndexKeys.has(k));
   const orphanEdgeKeys = edgeKeyKeys.filter((k) => !expectedEdgeKeys.has(k));
+
+  // Safely reclaim orphaned mem:graph:index-manifest pages ONLY when no migration is active/paused
+  let orphanManifestKeys = [];
+  if (!migrationJob || migrationJob.state === "ready") {
+    orphanManifestKeys = await listScopeKeys("mem:graph:index-manifest");
+  }
 
   let totalKeysDeleted = 0;
   if (!dryRun) {
@@ -3384,11 +3393,17 @@ async function reclaimDeadRetrievalAndOrphanKeys(engine, options = {}) {
       (k) => engine.kvDelete("mem:graph:edge-key", k).catch(() => {}),
       24
     );
+    await probeInChunks(
+      orphanManifestKeys,
+      (k) => engine.kvDelete("mem:graph:index-manifest", k).catch(() => {}),
+      32
+    );
     totalKeysDeleted =
       keysToDeleteRetrieval.length +
       orphanNodeDegrees.length +
       orphanNameIndex.length +
-      orphanEdgeKeys.length;
+      orphanEdgeKeys.length +
+      orphanManifestKeys.length;
   }
 
   return {
@@ -3406,6 +3421,7 @@ async function reclaimDeadRetrievalAndOrphanKeys(engine, options = {}) {
     orphanNodeDegreesFound: orphanNodeDegrees.length,
     orphanNameIndexFound: orphanNameIndex.length,
     orphanEdgeKeysFound: orphanEdgeKeys.length,
+    orphanManifestKeysFound: orphanManifestKeys.length,
     totalKeysDeleted
   };
 }
@@ -4107,21 +4123,80 @@ async function runOptimizeRam(secret) {
   process.exit(0);
 }
 
+/**
+ * Fetches GET /agentmemory/graph/index with brief retry backoff to absorb 0.9.40's
+ * transient state:"paused" blips during active 5-50ms live control.pending commits.
+ */
+async function fetchGraphIndexWithRetry(secret, opts = {}) {
+  const baseUrl = opts.baseUrl || BASE_URL;
+  const fetchImpl = opts.fetchImpl || fetch;
+  const retries = Number.isFinite(Number(opts.retries)) ? Math.max(0, Math.floor(Number(opts.retries))) : 3;
+  const delayMs = Number.isFinite(Number(opts.delayMs)) ? Math.max(0, Number(opts.delayMs)) : 350;
+  const sleepFn =
+    typeof opts.sleepFn === "function"
+      ? opts.sleepFn
+      : (ms) => new Promise((resolve) => setTimeout(resolve, ms));
+
+  let lastData = null;
+  for (let attempt = 0; attempt <= retries; attempt++) {
+    const res = await fetchImpl(`${baseUrl}/agentmemory/graph/index`, {
+      method: "GET",
+      headers: { Authorization: `Bearer ${secret}` }
+    }).catch(() => null);
+    if (!res || !res.ok) {
+      lastData = res ? { error: `HTTP ${res.status}` } : null;
+      if (attempt < retries && delayMs > 0) await sleepFn(delayMs);
+      continue;
+    }
+    const data = await res.json().catch(() => null);
+    lastData = data;
+    const looksTransientPending =
+      Boolean(data) &&
+      data.state === "paused" &&
+      !data.ready &&
+      !data.error &&
+      data.control?.status !== "paused";
+    if (!looksTransientPending || attempt === retries) {
+      return data;
+    }
+    if (delayMs > 0) await sleepFn(delayMs);
+  }
+  return lastData;
+}
+
 async function queryGraph(secret, limit = 500, opts = {}) {
   const baseUrl = opts.baseUrl || BASE_URL;
   const fetchImpl = opts.fetchImpl || fetch;
+  const retries = Number.isFinite(Number(opts.retries)) ? Math.max(0, Math.floor(Number(opts.retries))) : 2;
+  const retryDelayMs = Number.isFinite(Number(opts.retryDelayMs))
+    ? Math.max(0, Number(opts.retryDelayMs))
+    : 350;
+  const sleepFn =
+    typeof opts.sleepFn === "function"
+      ? opts.sleepFn
+      : (ms) => new Promise((resolve) => setTimeout(resolve, ms));
   const bodyPayload = { limit };
   if (typeof opts.overview === "boolean") bodyPayload.overview = opts.overview;
-  const res = await fetchImpl(`${baseUrl}/agentmemory/graph/query`, {
-    method: "POST",
-    headers: {
-      Authorization: `Bearer ${secret}`,
-      "Content-Type": "application/json"
-    },
-    body: JSON.stringify(bodyPayload)
-  });
-  if (!res.ok) throw new Error(`graph/query failed: HTTP ${res.status}`);
-  const data = await res.json();
+
+  let data = null;
+  for (let attempt = 0; attempt <= retries; attempt++) {
+    const res = await fetchImpl(`${baseUrl}/agentmemory/graph/query`, {
+      method: "POST",
+      headers: {
+        Authorization: `Bearer ${secret}`,
+        "Content-Type": "application/json"
+      },
+      body: JSON.stringify(bodyPayload)
+    });
+    if (!res.ok) throw new Error(`graph/query failed: HTTP ${res.status}`);
+    data = await res.json();
+    const transientUnavailable =
+      (!Array.isArray(data?.nodes) || data.nodes.length === 0) &&
+      typeof data?.warning === "string" &&
+      /Graph index is unavailable|Graph changed during the query/i.test(data.warning);
+    if (!transientUnavailable || attempt === retries) break;
+    if (retryDelayMs > 0) await sleepFn(retryDelayMs);
+  }
   const nodes = data.nodes || [];
   const edges = data.edges || [];
 
@@ -4638,6 +4713,20 @@ async function inspectAndHealLogs(secret, options = {}) {
         detectedIssues.add("router_groq_413");
         matchedInFile.push("router_groq_413");
       }
+      if (/\[Router\].*returned 503/i.test(scanText)) {
+        detectedIssues.add("router_upstream_503");
+        matchedInFile.push("router_upstream_503");
+      }
+      const timeoutMatches = scanText.match(/\[Router\].*unreachable \([^)]*aborted/gi);
+      if (timeoutMatches && timeoutMatches.length >= 3) {
+        detectedIssues.add("router_timeout_storm");
+        matchedInFile.push("router_timeout_storm");
+      }
+      const fallbackMatches = scanText.match(/Local Extractive Fallback/gi);
+      if (fallbackMatches && fallbackMatches.length >= 3) {
+        detectedIssues.add("router_extractive_fallback_storm");
+        matchedInFile.push("router_extractive_fallback_storm");
+      }
     }
 
     cursorState.files[logPath] = {
@@ -4658,15 +4747,28 @@ async function inspectAndHealLogs(secret, options = {}) {
   }
 
   if (detectedIssues.has("graph_index_paused")) {
-    await fetch(`${BASE_URL}/agentmemory/graph/index/resume`, {
-      method: "POST",
-      headers: {
-        Authorization: `Bearer ${secret}`,
-        "Content-Type": "application/json"
-      },
-      body: JSON.stringify({ allowLegacyScan: true })
-    }).catch(() => {});
-    autoHealedActions.push("resumed_paused_graph_index");
+    const confirmedIndex = await fetchGraphIndexWithRetry(secret, {
+      baseUrl: options.baseUrl || BASE_URL,
+      fetchImpl: options.fetchImpl || fetch,
+      retries: 2,
+      delayMs: 350
+    }).catch(() => null);
+    if (
+      confirmedIndex &&
+      (confirmedIndex.state === "paused" || confirmedIndex.control?.status === "paused") &&
+      !confirmedIndex.ready &&
+      (confirmedIndex.error || confirmedIndex.control?.status === "paused")
+    ) {
+      await (options.fetchImpl || fetch)(`${options.baseUrl || BASE_URL}/agentmemory/graph/index/resume`, {
+        method: "POST",
+        headers: {
+          Authorization: `Bearer ${secret}`,
+          "Content-Type": "application/json"
+        },
+        body: JSON.stringify({ allowLegacyScan: true })
+      }).catch(() => {});
+      autoHealedActions.push("resumed_paused_graph_index");
+    }
   }
 
   if (
@@ -4739,17 +4841,15 @@ async function runHeal(secret) {
     ? await drainRes.json()
     : { error: `HTTP ${drainRes.status}` };
 
-  let indexRes = await fetch(`${BASE_URL}/agentmemory/graph/index`, {
-    method: "GET",
-    headers: { Authorization: `Bearer ${secret}` }
-  });
-  let indexData = indexRes.ok
-    ? await indexRes.json()
-    : { error: `HTTP ${indexRes.status}` };
+  let indexData =
+    (await fetchGraphIndexWithRetry(secret, { baseUrl: BASE_URL, retries: 3, delayMs: 350 })) || {
+      error: "unreachable"
+    };
 
   if (
     (indexData.state === "paused" || indexData.control?.status === "paused") &&
-    !indexData.ready
+    !indexData.ready &&
+    (indexData.error || indexData.control?.status === "paused")
   ) {
     await fetch(`${BASE_URL}/agentmemory/graph/index/resume`, {
       method: "POST",
@@ -4760,11 +4860,9 @@ async function runHeal(secret) {
       body: JSON.stringify({ allowLegacyScan: true })
     }).catch(() => {});
     await new Promise((r) => setTimeout(r, 2000));
-    indexRes = await fetch(`${BASE_URL}/agentmemory/graph/index`, {
-      method: "GET",
-      headers: { Authorization: `Bearer ${secret}` }
-    });
-    indexData = indexRes.ok ? await indexRes.json() : indexData;
+    indexData =
+      (await fetchGraphIndexWithRetry(secret, { baseUrl: BASE_URL, retries: 2, delayMs: 350 })) ||
+      indexData;
   }
 
   let resourceMaintenance = {
@@ -5532,6 +5630,7 @@ async function runMaintainCycle(deps = {}, options = {}) {
   const compactGraveyardFn = deps.compactGraveyardFn || compactGraveyardFile;
   const autoSafeScanFn = deps.autoSafeScanFn || findSemanticDuplicateCandidates;
   const mergePlanFn = deps.mergePlanFn || applySemanticMergePlan;
+  const pruneFn = deps.pruneFn || ((eng, opts) => executePrune(eng, opts));
   const budgetSimFn = deps.budgetSimFn || runBudgetSimulation;
   const compactEdgesFn = deps.compactEdgesFn || compactRedundantEdges;
   const quiescenceFn =
@@ -5604,6 +5703,7 @@ async function runMaintainCycle(deps = {}, options = {}) {
     let dedup = null;
     let selfLoops = null;
     let autoSafeMerges = null;
+    let prune = null;
     let beautifyPass1 = null;
     let budgetMid = null;
     let compaction = null;
@@ -5653,6 +5753,14 @@ async function runMaintainCycle(deps = {}, options = {}) {
             { graveyardPath }
           );
         }
+      }
+
+      if (options.prune !== false) {
+        prune = await pruneFn(engine, {
+          days,
+          includeStale: false,
+          includeHallucinations: true
+        });
       }
 
       const [liveNodesRaw, liveEdgesRaw] = await Promise.all([
@@ -5825,11 +5933,13 @@ async function runMaintainCycle(deps = {}, options = {}) {
       duplicatesMerged: dedup?.mergedDuplicateNodesCount || 0,
       autoSafeMerged: autoSafeMerges?.mergedCount || 0,
       selfLoopsRemoved: selfLoops?.removedCount || 0,
+      prunedScratchCount: prune?.prunedNodesCount || 0,
       redundantEdgesDeleted:
         (dedup?.deletedRedundantEdgesCount || 0) +
         (autoSafeMerges?.deletedRedundantEdgesCount || 0),
       compactedEdgesCount: compaction?.compactedCount || 0,
       deadKeysReclaimed: reclaimDead?.totalKeysDeleted || 0,
+      orphanManifestReclaimed: reclaimDead?.orphanManifestKeysFound || 0,
       graveyardArchivedCount: graveyardCompact?.archivedCount || 0,
       readsBeforeCompaction: Number.isFinite(budgetMid?.estimatedReads)
         ? budgetMid.estimatedReads
@@ -5860,6 +5970,7 @@ async function runMaintainCycle(deps = {}, options = {}) {
         dedup,
         selfLoops,
         autoSafeMerges,
+        prune,
         beautifyPass1,
         compaction: compactionSummary,
         beautifySweep,
@@ -6032,7 +6143,7 @@ function evaluateVerifyInvariants(metrics, strict = false) {
 }
 
 /**
- * Non-destructive v4.5.7 verification gate (--verify-json [--strict]).
+ * Non-destructive v4.7.0 verification gate (--verify-json [--strict]).
  */
 async function runVerifyJson(deps = {}, options = {}) {
   const secret = deps.secret ?? getSecret();
@@ -6048,12 +6159,7 @@ async function runVerifyJson(deps = {}, options = {}) {
   try {
     const [graphState, indexData, statsData, audit, control] = await Promise.all([
       queryGraph(secret, 500, { baseUrl, fetchImpl }),
-      fetchImpl(`${baseUrl}/agentmemory/graph/index`, {
-        method: "GET",
-        headers: { Authorization: `Bearer ${secret}` }
-      })
-        .then((res) => (res.ok ? res.json() : null))
-        .catch(() => null),
+      fetchGraphIndexWithRetry(secret, { baseUrl, fetchImpl, retries: 3, delayMs: 350 }),
       fetchImpl(`${baseUrl}/agentmemory/graph/stats`, {
         method: "GET",
         headers: { Authorization: `Bearer ${secret}` }
@@ -6451,12 +6557,7 @@ async function main() {
     if (mode === "--status") {
       const [{ data, nodes, edges, unlinked, degrees }, indexData, integrity] = await Promise.all([
         queryGraph(secret),
-        fetch(`${BASE_URL}/agentmemory/graph/index`, {
-          method: "GET",
-          headers: { Authorization: `Bearer ${secret}` }
-        })
-          .then((res) => (res.ok ? res.json() : null))
-          .catch(() => null),
+        fetchGraphIndexWithRetry(secret, { baseUrl: BASE_URL, retries: 3, delayMs: 350 }),
         (async () => {
           let eng = null;
           try {
@@ -7147,6 +7248,7 @@ export {
   deleteNodesAcross5Layers,
   executePrune,
   queryGraph,
+  fetchGraphIndexWithRetry,
   classifyNodeDomain,
   determineSemanticRelation,
   pickSemanticAnchor,

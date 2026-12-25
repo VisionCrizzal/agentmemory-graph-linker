@@ -10,6 +10,7 @@ import {
   buildLocalExtractiveFallback,
   selectTargetsForFormat,
   computeCooldownMs,
+  formatCompactErrorSnippet,
   sanitizeForTarget,
   detectExpectedFormat,
   TARGETS,
@@ -143,7 +144,9 @@ test("selectTargetsForFormat separates fast vs accuracy tiers and excludes dead 
   }
 
   assert.equal(fastTargets.some((t) => t.model === "gemma-4-31b-it"), true);
-  assert.equal(fastTargets.indexOf(fastTargets.find((t) => t.model === "gemma-4-31b-it")), 4);
+  assert.equal(fastTargets.indexOf(fastTargets.find((t) => t.model === "qwen/qwen3.8-27b")), 3);
+  assert.equal(fastTargets.indexOf(fastTargets.find((t) => t.model === "gemma-4-26b-a4b-it")), 4);
+  assert.equal(fastTargets.indexOf(fastTargets.find((t) => t.model === "gemma-4-31b-it")), 5);
   assert.equal(TARGETS.find((t) => t.model === "gemini-4-hydrogen")?.extraPayload?.reasoning_effort, "low");
   assert.equal(TARGETS.find((t) => t.model === "gemini-3-flash-preview")?.extraPayload?.reasoning_effort, "low");
   assert.equal(TARGETS.find((t) => t.model === "gemma-4-31b-it")?.extraPayload, undefined);
@@ -240,7 +243,7 @@ test("v4.4 computeCooldownMs handles 413, 404, 400 vs tool_use_failed, 429 PerDa
   assert.equal(computeCooldownMs(geminiTarget, 400, "invalid argument"), 10 * 60 * 1000);
   assert.equal(computeCooldownMs(geminiTarget, 429, "Quota exceeded tokens per day"), 10 * 60 * 1000);
   assert.equal(computeCooldownMs(geminiTarget, 499, "unclosed_graph_xml"), 15 * 1000);
-  assert.equal(computeCooldownMs(geminiTarget, 503, "unavailable"), 45 * 1000);
+  assert.equal(computeCooldownMs(geminiTarget, 503, "unavailable"), 60 * 1000);
 
   assert.equal(geminiTarget?.timeoutMs, 24000);
   for (const groqModel of ["openai/gpt-oss-120b", "openai/gpt-oss-20b", "qwen/qwen3.8-27b"]) {
@@ -318,4 +321,54 @@ test("v4.3 handles <temporal_graph> and self-closing <relationships/> in detecti
     })
   ).choices[0].message.content;
   assert.match(graphFallback, /<entities><\/entities>[\s\S]*<relationships><\/relationships>/);
+});
+
+test("v4.5 strips self-loop edges, blocks brain scratch paths, applies 503/timeout exponential backoff, and compacts error logs", () => {
+  // 1. brain/<uuid>/scratch is noisy; persistent workspace ~/.gemini/antigravity/scratch/ is clean
+  assert.equal(
+    isNoisyScratchEntityName(
+      "/Users/dev/.gemini/antigravity/brain/aa21f072-60c4-4f8f-8633-0912b16929d5/scratch/probe.mjs"
+    ),
+    true
+  );
+  assert.equal(
+    isNoisyScratchEntityName(
+      "/Users/dev/.gemini/antigravity/scratch/agentmemory-graph-linker/router/smart-router.mjs"
+    ),
+    false
+  );
+
+  // 2. Self-loop stripping in sanitizeGraphXmlOutput (case & hyphen insensitive)
+  const selfLoopXml = [
+    "<entities>",
+    '  <entity name="graph-linker" type="tool"/>',
+    '  <entity name="AgentMemory" type="project"/>',
+    "</entities>",
+    "<relationships>",
+    '  <relationship source="Graph\u2011Linker" target="graph-linker" type="uses"/>',
+    '  <relationship source="graph-linker" target="AgentMemory" type="optimizes"/>',
+    "</relationships>"
+  ].join("\n");
+  const cleaned = sanitizeGraphXmlOutput(selfLoopXml);
+  assert.doesNotMatch(cleaned, /source="Graph-Linker"\s+target="graph-linker"/i);
+  assert.match(cleaned, /<relationship source="graph-linker" target="AgentMemory" type="optimizes"\/>/);
+
+  // 3. Exponential backoff for 503 and status 0 (AbortError/network)
+  const gemmaTarget = TARGETS.find((t) => t.model === "gemma-4-31b-it");
+  assert.equal(computeCooldownMs(gemmaTarget, 503, "unavailable", 1), 60 * 1000);
+  assert.equal(computeCooldownMs(gemmaTarget, 503, "unavailable", 2), 3 * 60 * 1000);
+  assert.equal(computeCooldownMs(gemmaTarget, 503, "unavailable", 3), 5 * 60 * 1000);
+  assert.equal(computeCooldownMs(gemmaTarget, 503, "unavailable", 7), 5 * 60 * 1000);
+  assert.equal(computeCooldownMs(gemmaTarget, 0, "This operation was aborted", 1), 60 * 1000);
+  assert.equal(computeCooldownMs(gemmaTarget, 0, "This operation was aborted", 2), 3 * 60 * 1000);
+  assert.equal(computeCooldownMs(gemmaTarget, 0, "This operation was aborted", 3), 5 * 60 * 1000);
+
+  // 4. Compact single-line error snippet & tuned 14s timeouts
+  assert.equal(
+    formatCompactErrorSnippet('{\n  "error": {\n    "code": 503,\n    "message": "high demand"\n  }\n}', 64),
+    '{ "error": { "code": 503, "message": "high demand" } }'
+  );
+  for (const model of ["gemma-4-31b-it", "gemma-4-26b-a4b-it", "gemini-3.1-flash-lite-preview"]) {
+    assert.equal(TARGETS.find((t) => t.model === model)?.timeoutMs, 14000, `expected 14s timeout on ${model}`);
+  }
 });

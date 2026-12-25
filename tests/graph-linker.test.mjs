@@ -35,6 +35,8 @@ import {
   buildDeduplicationPlan,
   classifyNodeDomain,
   determineSemanticRelation,
+  queryGraph,
+  fetchGraphIndexWithRetry,
   pickAnchorForIsolatedNode,
   removeSelfLoopEdges,
   runBeautify,
@@ -176,8 +178,8 @@ test("classifyNodeDomain and determineSemanticRelation classify domains and rela
   );
 });
 
-test("evaluateVerifyInvariants and runVerifyJson enforce non-destructive v4.5.7 verification gates", async () => {
-  assert.equal(VERSION, "4.5.7");
+test("evaluateVerifyInvariants and runVerifyJson enforce non-destructive v4.7.0 verification gates", async () => {
+  assert.equal(VERSION, "4.7.0");
   // Backward-compatible fallback when budgetExhausted is omitted
   assert.equal(
     evaluateVerifyInvariants(
@@ -346,7 +348,7 @@ test("evaluateVerifyInvariants and runVerifyJson enforce non-destructive v4.5.7 
     );
 
     assert.equal(report.status, "verified");
-    assert.equal(report.version, "4.5.7");
+    assert.equal(report.version, "4.7.0");
     assert.equal(report.invariants.unlinkedCount, 0);
     assert.equal(report.invariants.trulyIsolatedViewCount, 0);
     assert.equal(report.invariants.viewOnlyUnlinkedCount, 0);
@@ -386,7 +388,7 @@ test("evaluateVerifyInvariants and runVerifyJson enforce non-destructive v4.5.7 
   assert.equal(schema3Report.invariants.singleScopeBytes, 524288);
 });
 
-test("CLI --help prints v4.5.7 usage and unknown flags exit non-zero without touching live DB", async () => {
+test("CLI --help prints v4.7.0 usage and unknown flags exit non-zero without touching live DB", async () => {
   const isolatedDataDir = path.join(os.tmpdir(), `agm-isolated-${process.pid}`);
   const isolatedEnv = {
     ...process.env,
@@ -397,7 +399,7 @@ test("CLI --help prints v4.5.7 usage and unknown flags exit non-zero without tou
   const { stdout } = await execFileAsync(process.execPath, [GRAPH_LINKER_PATH, "--help"], {
     env: isolatedEnv
   });
-  assert.match(stdout, /AgentMemory Graph Linker v4\.5\.7/);
+  assert.match(stdout, /AgentMemory Graph Linker v4\.7\.0/);
   assert.match(stdout, /--maintain/);
   assert.match(stdout, /--force-view-links/);
   assert.match(stdout, /--clean-self-loops/);
@@ -424,7 +426,7 @@ test("CLI --help prints v4.5.7 usage and unknown flags exit non-zero without tou
     (err) => {
       assert.notEqual(err.code, 0);
       assert.match(err.stderr, /Unknown flag: --not-a-valid-flag/);
-      assert.match(err.stderr, /AgentMemory Graph Linker v4\.5\.7/);
+      assert.match(err.stderr, /AgentMemory Graph Linker v4\.7\.0/);
       return true;
     }
   );
@@ -1497,7 +1499,7 @@ test("v4.5.3 runMaintainCycle supports zero-mutation dry-run, closed-loop mainte
       graveyardDays: 1
     });
     assert.equal(dryReport.status, "dry_run");
-    assert.equal(dryReport.version, "4.5.7");
+    assert.equal(dryReport.version, "4.7.0");
     assert.equal(dryReport.dryRun, true);
     assert.equal(dryReport.forceViewLinks, false);
     assert.equal(dryReport.selfLoopsFound, 2);
@@ -1592,7 +1594,7 @@ test("v4.5.3 runMaintainCycle supports zero-mutation dry-run, closed-loop mainte
       targetMaxReads: 3750
     });
     assert.equal(liveReport.status, "maintained");
-    assert.equal(liveReport.version, "4.5.7");
+    assert.equal(liveReport.version, "4.7.0");
     assert.equal(liveReport.forceViewLinks, false);
     assert.equal(liveReport.lockReleased, true);
     assert.equal(liveReport.steps.selfLoops.status, "clean");
@@ -1843,7 +1845,7 @@ test("v4.5.3 pickAnchorForIsolatedNode and runBeautify skip viewOnlyUnlinked by 
     },
     rebuildSnapshotFn: async () => { rebuildCalls += 1; }
   });
-  assert.equal(noOpReport.version, "4.5.7");
+  assert.equal(noOpReport.version, "4.7.0");
   assert.equal(noOpReport.forceViewLinks, false);
   assert.equal(noOpReport.trulyIsolatedViewCount, 0);
   assert.equal(noOpReport.viewOnlyUnlinkedCount, 1);
@@ -2464,7 +2466,7 @@ test("v4.5.7 inspectIndexIntegrity checks inventory parity + coverage sessions, 
       },
       { dryRun: false, targetMaxReads: 3750 }
     );
-    assert.equal(report.version, "4.5.7");
+    assert.equal(report.version, "4.7.0");
     assert.equal(report.deltaSummary.nodesBefore, 1000);
     assert.equal(report.deltaSummary.nodesAfter, 987);
     assert.equal(report.deltaSummary.nodesDelta, -13);
@@ -2516,6 +2518,197 @@ test("v4.5.7 inspectIndexIntegrity checks inventory parity + coverage sessions, 
       secondCompact.savingsPercent > 0,
       `incremental savings must be positive even when monthly archive already exists, got ${secondCompact.savingsPercent}`
     );
+  } finally {
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test("v4.7.0 brain-scratch detection, safe manifest reclamation, transient-pending retries, router log alarms, and maintain prune-before-beautify", async () => {
+  // 1. Antigravity brain scratch is pruned; workspace scratch repo is preserved
+  assert.equal(
+    isTransientScratchNode({
+      name: "/Users/dev/.gemini/antigravity/brain/aa21f072-60c4-4f8f-8633-0912b16929d5/scratch/tmp.mjs"
+    }),
+    true
+  );
+  assert.equal(
+    isTransientScratchNode({
+      name: "/Users/dev/.gemini/antigravity/scratch/agentmemory-graph-linker/install.sh"
+    }),
+    false
+  );
+
+  // 2. reclaimDeadRetrievalAndOrphanKeys deletes mem:graph:index-manifest ONLY when migration state === "ready" or absent
+  const manifestKeys = new Map([
+    ["job1:page:0", { ids: ["n1"] }],
+    ["job1:page:1", { ids: ["n2"] }]
+  ]);
+  let migrationJob = { jobId: "job1", state: "paused" };
+  const manifestEngine = {
+    async kvList() { return []; },
+    async kvListKeys(bucket) {
+      if (bucket === "mem:graph:index-manifest") return Array.from(manifestKeys.keys());
+      return [];
+    },
+    async kvGet(bucket, key) {
+      if (bucket === "mem:graph:retrieval-control" && key === "current") return { buildId: "b5", schema: 5 };
+      if (bucket === "mem:graph:index-migration" && key === "current") return migrationJob;
+      return null;
+    },
+    async kvDelete(bucket, key) {
+      if (bucket === "mem:graph:index-manifest") manifestKeys.delete(key);
+    }
+  };
+  const whilePaused = await reclaimDeadRetrievalAndOrphanKeys(manifestEngine, {
+    dryRun: false,
+    scanStateStoreFile: false,
+    graveyardPath: path.join(os.tmpdir(), "nonexistent-graveyard-v470.jsonl")
+  });
+  assert.equal(whilePaused.orphanManifestKeysFound, 0);
+  assert.equal(manifestKeys.size, 2, "must not touch manifest keys while migration is paused/building");
+
+  migrationJob = { jobId: "job1", state: "ready" };
+  const whenReady = await reclaimDeadRetrievalAndOrphanKeys(manifestEngine, {
+    dryRun: false,
+    scanStateStoreFile: false,
+    graveyardPath: path.join(os.tmpdir(), "nonexistent-graveyard-v470.jsonl")
+  });
+  assert.equal(whenReady.orphanManifestKeysFound, 2);
+  assert.equal(whenReady.totalKeysDeleted, 2);
+  assert.equal(manifestKeys.size, 0);
+
+  // 3. fetchGraphIndexWithRetry & queryGraph absorb transient 0.9.40 control.pending blips
+  let indexAttempts = 0;
+  const recoveredIndex = await fetchGraphIndexWithRetry("mock-secret", {
+    baseUrl: "http://mock.local",
+    retries: 3,
+    delayMs: 0,
+    fetchImpl: async () => {
+      indexAttempts += 1;
+      return {
+        ok: true,
+        async json() {
+          return indexAttempts < 3
+            ? { state: "paused", ready: false, control: { status: "ready", pending: true } }
+            : { state: "ready", ready: true, control: { status: "ready" } };
+        }
+      };
+    }
+  });
+  assert.equal(indexAttempts, 3);
+  assert.equal(recoveredIndex.state, "ready");
+  assert.equal(recoveredIndex.ready, true);
+
+  let queryAttempts = 0;
+  const recoveredQuery = await queryGraph("mock-secret", 500, {
+    baseUrl: "http://mock.local",
+    retries: 2,
+    retryDelayMs: 0,
+    fetchImpl: async () => {
+      queryAttempts += 1;
+      return {
+        ok: true,
+        async json() {
+          return queryAttempts === 1
+            ? { nodes: [], edges: [], warning: "Graph index is unavailable. Run agentmemory graph-index status" }
+            : { nodes: [{ id: "n1", name: "Alpha", type: "concept" }], edges: [] };
+        }
+      };
+    }
+  });
+  assert.equal(queryAttempts, 2);
+  assert.equal(recoveredQuery.nodes.length, 1);
+
+  // 4. inspectAndHealLogs detects router 503/timeout/fallback storms & skips resume on transient pause
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "agm-v470-logs-"));
+  const routerLog = path.join(tmpDir, "smart-router.log");
+  const daemonLog = path.join(tmpDir, "agentmemory.log");
+  const cursorPath = path.join(tmpDir, "cursor.json");
+  const lockPath = path.join(tmpDir, "maintenance.lock");
+  let resumeCalled = false;
+  try {
+    fs.writeFileSync(
+      routerLog,
+      [
+        "[Router] Gemma 4 31B returned 503 (cooldown 60s, streak 1): unavailable",
+        "[Router] Gemma 4 26B unreachable (This operation was aborted), cooldown 60s",
+        "[Router] Gemma 4 31B unreachable (This operation was aborted), cooldown 180s",
+        "[Router] Gemini 3.1 unreachable (This operation was aborted), cooldown 60s",
+        "[Router] All remote/local LLM targets cooling down -> using Zero-Fail Local Extractive Fallback!",
+        "[Router] All remote/local LLM targets cooling down -> using Zero-Fail Local Extractive Fallback!",
+        "[Router] All remote/local LLM targets cooling down -> using Zero-Fail Local Extractive Fallback!"
+      ].join("\n") + "\n"
+    );
+    fs.writeFileSync(daemonLog, "graph index paused waiting for pending commit\n");
+
+    const logReport = await inspectAndHealLogs("mock-secret", {
+      resetCursor: true,
+      logPaths: [routerLog, daemonLog],
+      cursorPath,
+      baseUrl: "http://mock.local",
+      fetchImpl: async (url) => {
+        if (url.endsWith("/agentmemory/graph/index/resume")) {
+          resumeCalled = true;
+          return { ok: true, async json() { return { resumed: true }; } };
+        }
+        return { ok: true, async json() { return { state: "ready", ready: true }; } };
+      }
+    });
+    assert.ok(logReport.detectedIssues.includes("router_upstream_503"));
+    assert.ok(logReport.detectedIssues.includes("router_timeout_storm"));
+    assert.ok(logReport.detectedIssues.includes("router_extractive_fallback_storm"));
+    assert.equal(resumeCalled, false, "must NOT call /graph/index/resume when transient pause already recovered");
+
+    // 5. runMaintainCycle executes prune BEFORE beautifyPass1 and reports prunedScratchCount & orphanManifestReclaimed
+    const order = [];
+    const maintainReport = await runMaintainCycle(
+      {
+        engine: {
+          async kvList(bucket) {
+            if (bucket === "mem:graph:nodes") {
+              return [{ id: "orphaned_neighbor", type: "concept", name: "NeighborOrphanedByPrune" }];
+            }
+            return [];
+          },
+          async kvGet() { return null; }
+        },
+        secret: "mock-secret",
+        maintenanceLockPath: lockPath,
+        applyPatchesFn: () => { order.push("patches"); },
+        quiescenceFn: async () => ({ quiescent: true, nodes: 10, edges: 20 }),
+        dedupFn: async () => { order.push("dedup"); return { mergedDuplicateNodesCount: 0 }; },
+        removeSelfLoopsFn: async () => { order.push("selfLoops"); return { removedCount: 0 }; },
+        autoSafeScanFn: async () => ({ autoSafePlan: [] }),
+        pruneFn: async (_eng, opts) => {
+          order.push("prune");
+          assert.equal(opts.includeStale, false);
+          assert.equal(opts.includeHallucinations, true);
+          return { status: "pruned_to_cold_graveyard", prunedNodesCount: 1, prunedEdgesCount: 1 };
+        },
+        beautifyFn: async () => {
+          order.push("beautify");
+          return { globalIsolatedLinked: 1 };
+        },
+        budgetSimFn: async () => ({ estimatedReads: 200, maxReads: 4096, wouldTruncate: false }),
+        reclaimFn: async () => {
+          order.push("reclaim");
+          return { status: "reclaimed", orphanManifestKeysFound: 1325, totalKeysDeleted: 1325 };
+        },
+        verifyFn: async () => {
+          order.push("verify");
+          return {
+            status: "verified",
+            invariants: { totalStoreNodes: 9, totalStoreEdges: 20, estimatedReads: 200, maxReads: 4096, headroomReads: 3896 }
+          };
+        }
+      },
+      { dryRun: false, targetMaxReads: 3750 }
+    );
+    assert.equal(maintainReport.status, "maintained");
+    assert.deepEqual(order, ["patches", "dedup", "selfLoops", "prune", "beautify", "reclaim", "verify"]);
+    assert.equal(maintainReport.deltaSummary.prunedScratchCount, 1);
+    assert.equal(maintainReport.deltaSummary.orphanManifestReclaimed, 1325);
+    assert.equal(maintainReport.steps.prune.prunedNodesCount, 1);
   } finally {
     fs.rmSync(tmpDir, { recursive: true, force: true });
   }

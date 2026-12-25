@@ -5,12 +5,13 @@ import os from "node:os";
 import { fileURLToPath } from "node:url";
 
 /**
- * AgentMemory 12-Tier Task-Aware Fault-Tolerant Smart AI Router (v4.4)
+ * AgentMemory 12-Tier Task-Aware Fault-Tolerant Smart AI Router (v4.5)
  * - Task-aware model tiering (fast high-quota for <observation>, accuracy-first for <summary> & <entities> / <temporal_graph>)
- * - Includes Gemini 4 Hydrogen, Gemini 3 Flash Preview (reasoning_effort: low), Gemma 4 31B IT (14.4K RPD), and Groq 8,500-char prompt capping (413 prevention)
+ * - Includes Gemini 4 Hydrogen, Gemini 3 Flash Preview (reasoning_effort: low), Gemma 4 31B IT (14s timeout), Groq fast tiers ahead of 503-prone Gemma pools, and Groq 8,500-char prompt capping (413 prevention)
+ * - Exponential backoff on consecutive 503 / AbortError timeouts (1m -> 3m -> 5m) & compact single-line error logs
  * - Surrogate-safe UTF-16 prompt & fallback slicing (#1598)
  * - Truncated reply (finish_reason === "length" / unclosed XML / self-closing <relationships/>) detection & automatic tier failover (#1495)
- * - Zero-Token Hallucination, Unicode dash & Scratch Noise Gate on <entities>, <temporal_graph>, <observation>, and <summary> XML
+ * - Zero-Token Hallucination, Self-Loop Strip, Unicode dash & Scratch Noise Gate on <entities>, <temporal_graph>, <observation>, and <summary> XML
  * - Nested XML entity unescaping so &amp;quot; / &amp;lt; phantoms never enter the graph
  * - Instant Zero-Token DIRECT_GRAPH_XML passthrough (<1ms) and dual-path Maintenance Lock freeze
  */
@@ -50,6 +51,7 @@ function isNoisyScratchEntityName(name) {
   if (
     nm.includes("/.system_generated/") ||
     nm.includes("/.user_uploaded/media_") ||
+    /\/\.gemini\/antigravity\/brain\/[0-9a-f-]{8,}\/scratch(?:\/|$)/i.test(nm) ||
     /^media_\d+_[0-9a-f]+\.[a-z0-9]+$/i.test(nm) ||
     /^task-\d+\.log$/i.test(nm) ||
     /^steps\/\d+\/output\.txt$/i.test(nm) ||
@@ -152,7 +154,8 @@ function sanitizeGraphXmlOutput(xml) {
       blockedNames.has(tDecoded) ||
       blockedNames.has(tMapped) ||
       isNoisyScratchEntityName(sMapped) ||
-      isNoisyScratchEntityName(tMapped)
+      isNoisyScratchEntityName(tMapped) ||
+      sMapped.toLowerCase() === tMapped.toLowerCase()
     ) {
       return "";
     }
@@ -280,7 +283,7 @@ const TARGETS = [
       "Content-Type": "application/json"
     },
     model: "gemma-4-31b-it",
-    timeoutMs: 25000
+    timeoutMs: 14000
   },
   {
     name: "Gemma 4 26B MoE (Google High-Quota Fast Pool)",
@@ -290,7 +293,7 @@ const TARGETS = [
       "Content-Type": "application/json"
     },
     model: "gemma-4-26b-a4b-it",
-    timeoutMs: 25000
+    timeoutMs: 14000
   },
   {
     name: "Gemini 3.1 Flash Lite (Google AI Studio)",
@@ -300,7 +303,7 @@ const TARGETS = [
       "Content-Type": "application/json"
     },
     model: "gemini-3.1-flash-lite-preview",
-    timeoutMs: 18000
+    timeoutMs: 14000
   },
   {
     name: "Gemini Flash Lite (Google AI Studio - Fast Quota)",
@@ -340,9 +343,9 @@ const FAST_MODEL_ORDER = [
   "gemini-3.1-flash-lite-preview",
   "gemini-flash-lite-latest",
   "openai/gpt-oss-20b",
+  "qwen/qwen3.8-27b",
   "gemma-4-26b-a4b-it",
   "gemma-4-31b-it",
-  "qwen/qwen3.8-27b",
   "gemini-flash-latest",
   "gemini-3.8-flash",
   "gemini-3-flash-preview",
@@ -390,14 +393,21 @@ function selectTargetsForFormat(expectedFormat = "any", targets = TARGETS) {
 }
 
 const cooldownUntil = new Map();
+const consecutiveFailures = new Map();
 
 function isCoolingDown(target) {
   const until = cooldownUntil.get(target.name) || 0;
   return Date.now() < until;
 }
 
-function computeCooldownMs(target, status, errText = "") {
+function formatCompactErrorSnippet(errText = "", maxLen = 160) {
+  const compact = String(errText || "").replace(/\s+/g, " ").trim();
+  return sliceHeadSurrogateSafe(compact, maxLen);
+}
+
+function computeCooldownMs(target, status, errText = "", consecutiveCount = 1) {
   const msg = String(errText || "");
+  const streak = Math.max(1, Math.floor(Number(consecutiveCount) || 1));
   if (status === 413) return 0;
   if (status === 404) return 30 * 60 * 1000;
   if (status === 400) {
@@ -406,15 +416,27 @@ function computeCooldownMs(target, status, errText = "") {
   if (status === 429 && (msg.includes("tokens per day") || msg.includes("PerDay"))) {
     return 10 * 60 * 1000;
   }
+  if (status === 503 || status === 0) {
+    if (streak >= 3) return 5 * 60 * 1000;
+    if (streak === 2) return 3 * 60 * 1000;
+    return 60 * 1000;
+  }
   if (status === 499) return 15 * 1000;
   return 45 * 1000;
 }
 
+function markSuccess(target) {
+  consecutiveFailures.delete(target.name);
+}
+
 function markCooldown(target, status, errText = "") {
-  const ms = computeCooldownMs(target, status, errText);
+  const nextStreak = status === 413 ? 0 : (consecutiveFailures.get(target.name) || 0) + 1;
+  if (nextStreak > 0) consecutiveFailures.set(target.name, nextStreak);
+  const ms = computeCooldownMs(target, status, errText, nextStreak || 1);
   if (ms > 0) {
     cooldownUntil.set(target.name, Date.now() + ms);
   }
+  return { ms, streak: nextStreak };
 }
 
 /**
@@ -990,17 +1012,18 @@ const server = http.createServer(async (req, res) => {
     res.end(
       JSON.stringify({
         status: "ok",
-        version: "4.4",
+        version: "4.5",
         features: [
           "task-aware-model-tiering (fast-observation vs accuracy-summary-graph)",
           "surrogate-safe-truncation (#1598)",
           "max_tokens-truncated-reply-failover (#1495)",
-          "zero-token-hallucination-and-scratch-noise-gate",
+          "zero-token-hallucination-self-loop-and-scratch-noise-gate",
           "observation-summary-xml-sanitization",
           "nested-xml-entity-unescaping",
           "direct-graph-xml-zero-token-passthrough",
           "maintenance-lock-graph-freeze",
-          "groq-8500-char-cap-and-smart-cooldowns",
+          "groq-8500-char-cap-and-503-timeout-exponential-backoff",
+          "compact-single-line-error-logging",
           "temporal-graph-and-self-closing-relationships-support"
         ],
         chains: {
@@ -1123,6 +1146,7 @@ const server = http.createServer(async (req, res) => {
         const rawText = await response.text();
         const inspected = inspectAndCleanResponse(rawText, expectedFormat);
         if (inspected.ok) {
+          markSuccess(target);
           res.writeHead(200, { "Content-Type": "application/json" });
           res.end(inspected.data);
           return;
@@ -1134,17 +1158,17 @@ const server = http.createServer(async (req, res) => {
         continue;
       }
       const errText = await response.text();
-      markCooldown(target, response.status, errText);
+      const cd = markCooldown(target, response.status, errText);
       console.log(
-        `[Router] ${target.name} returned ${response.status} (cooling down): ${sliceHeadSurrogateSafe(
+        `[Router] ${target.name} returned ${response.status} (cooldown ${Math.round(cd.ms / 1000)}s, streak ${cd.streak}): ${formatCompactErrorSnippet(
           errText,
-          140
+          160
         )}`
       );
     } catch (err) {
-      markCooldown(target, 0, err.message);
+      const cd = markCooldown(target, 0, err.message);
       console.log(
-        `[Router] ${target.name} unreachable (${err.message}), cooling down & falling back...`
+        `[Router] ${target.name} unreachable (${formatCompactErrorSnippet(err.message, 80)}), cooldown ${Math.round(cd.ms / 1000)}s (streak ${cd.streak}) & falling back...`
       );
     }
   }
@@ -1161,7 +1185,7 @@ const isMain =
   Boolean(process.argv[1]) && path.resolve(process.argv[1]) === fileURLToPath(import.meta.url);
 if (isMain) {
   server.listen(PORT, "127.0.0.1", () => {
-    console.log(`Smart AI Router v4.4 listening on http://127.0.0.1:${PORT}`);
+    console.log(`Smart AI Router v4.5 listening on http://127.0.0.1:${PORT}`);
   });
 }
 
@@ -1174,6 +1198,7 @@ export {
   buildLocalExtractiveFallback,
   selectTargetsForFormat,
   computeCooldownMs,
+  formatCompactErrorSnippet,
   sanitizeForTarget,
   detectExpectedFormat,
   TARGETS,

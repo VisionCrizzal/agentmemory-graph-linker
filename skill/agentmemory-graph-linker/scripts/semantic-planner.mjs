@@ -22,7 +22,7 @@ import {
   triggerSnapshotRebuild as compactorRebuildSnapshot
 } from "./edge-compactor.mjs";
 
-export const PLANNER_VERSION = "4.5.7";
+export const PLANNER_VERSION = "4.7.0";
 
 const HOME = os.homedir();
 const DEFAULT_AGENTMEMORY_DIR =
@@ -300,7 +300,21 @@ function stripHomePrefix(normName) {
 }
 
 function classifyPathRoot(normName) {
-  const collapsed = String(normName || "").trim().replace(/\/+/g, "/").replace(/\/+$/, "") || "/";
+  const raw = String(normName || "").trim();
+  const urlMatch = raw.match(/^(https?):\/\/([^/\s?#]+)([^?#]*)/i);
+  if (urlMatch) {
+    const origin = urlMatch[2].toLowerCase();
+    const pathname =
+      (urlMatch[3] || "/").replace(/\/+/g, "/").replace(/\/+$/, "").toLowerCase() || "/";
+    return {
+      kind: "url",
+      origin,
+      pathname,
+      rel: `${origin}${pathname}`,
+      normalized: `${urlMatch[1].toLowerCase()}://${origin}${pathname}`
+    };
+  }
+  const collapsed = raw.replace(/\/+/g, "/").replace(/\/+$/, "") || "/";
   if (/^~(?:\/|$)/.test(collapsed) || /^\/(?:Users|home)\/[^/]+(?:\/|$)/i.test(collapsed)) {
     return {
       kind: "home",
@@ -315,10 +329,16 @@ function classifyPathRoot(normName) {
       normalized: collapsed.toLowerCase()
     };
   }
+  const lower = collapsed.toLowerCase();
+  const isTruncatedPrefix = /^\.{2,3}\//.test(lower);
+  const slashIdx = lower.lastIndexOf("/");
+  const parentDir = slashIdx > 0 ? lower.slice(0, slashIdx) : "";
   return {
     kind: "relative",
-    rel: collapsed.toLowerCase(),
-    normalized: collapsed.toLowerCase()
+    rel: lower,
+    normalized: lower,
+    parentDir,
+    isTruncatedPrefix
   };
 }
 
@@ -326,6 +346,10 @@ function hasConflictingPathRoots(prepA, prepB) {
   if (!prepA?.pathLike || !prepB?.pathLike) return false;
   const ra = classifyPathRoot(prepA.norm);
   const rb = classifyPathRoot(prepB.norm);
+  if (ra.kind === "url" || rb.kind === "url") {
+    if (ra.kind !== rb.kind) return true;
+    return ra.origin !== rb.origin || ra.pathname !== rb.pathname;
+  }
   if ((ra.kind === "home" && rb.kind === "system") || (ra.kind === "system" && rb.kind === "home")) {
     return true;
   }
@@ -333,6 +357,17 @@ function hasConflictingPathRoots(prepA, prepB) {
     return true;
   }
   if (ra.kind === "home" && rb.kind === "home" && ra.rel !== rb.rel) {
+    return true;
+  }
+  if (
+    ra.kind === "relative" &&
+    rb.kind === "relative" &&
+    !ra.isTruncatedPrefix &&
+    !rb.isTruncatedPrefix &&
+    ra.parentDir &&
+    rb.parentDir &&
+    ra.parentDir !== rb.parentDir
+  ) {
     return true;
   }
   return false;

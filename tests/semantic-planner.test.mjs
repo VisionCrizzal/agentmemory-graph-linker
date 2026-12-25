@@ -640,8 +640,8 @@ test("runApplyAndCompactCycle executes autoSafe merges, temporal links, edge com
   }
 });
 
-test("v4.5.7 PLANNER_VERSION and applySemanticMergePlan clean composite mem:graph:membership keys", async () => {
-  assert.equal(PLANNER_VERSION, "4.5.7");
+test("v4.7.0 PLANNER_VERSION and applySemanticMergePlan clean composite mem:graph:membership keys", async () => {
+  assert.equal(PLANNER_VERSION, "4.7.0");
 
   const nodes = [
     { id: "gn_keep", type: "concept", name: "KeepNode", aliases: [], sourceObservationIds: ["o1"], properties: {} },
@@ -968,4 +968,106 @@ test("v4.5.2 hasConflictingPathRoots blocks home-vs-system and distinct absolute
   } finally {
     fs.rmSync(tmpDir, { recursive: true, force: true });
   }
+});
+
+test("v4.7.0 hasConflictingPathRoots blocks distinct URL paths/origins and distinct relative parent dirs while keeping truncated/same URLs allowed", async () => {
+  assert.deepEqual(
+    evaluateMergeSafetyGuard(
+      { type: "file", name: "https://raw.githubusercontent.com/org/repo/main/Modding/README.md" },
+      { type: "file", name: "https://raw.githubusercontent.com/org/repo/main/README.md" }
+    ),
+    { allowed: false, reason: "conflicting_path_roots_blocked" }
+  );
+  assert.deepEqual(
+    evaluateMergeSafetyGuard(
+      { type: "file", name: "https://example.com/a/README.md" },
+      { type: "file", name: "https://other.org/a/README.md" }
+    ),
+    { allowed: false, reason: "conflicting_path_roots_blocked" }
+  );
+  assert.deepEqual(
+    evaluateMergeSafetyGuard(
+      { type: "file", name: "https://raw.githubusercontent.com/org/repo/main/README.md" },
+      { type: "file", name: "/Users/dev/repo/README.md" }
+    ),
+    { allowed: false, reason: "conflicting_path_roots_blocked" }
+  );
+  assert.deepEqual(
+    evaluateMergeSafetyGuard(
+      { type: "file", name: "$(getconf DARWIN_USER_CACHE_DIR)/ext/file.kbdx" },
+      { type: "file", name: "$(getconf DARWIN_USER_CACHE_DIR)/file.kbdx" }
+    ),
+    { allowed: false, reason: "conflicting_path_roots_blocked" }
+  );
+  assert.deepEqual(
+    evaluateMergeSafetyGuard(
+      { type: "file", name: "packages/alpha/README.md" },
+      { type: "file", name: "packages/beta/README.md" }
+    ),
+    { allowed: false, reason: "conflicting_path_roots_blocked" }
+  );
+  // Equivalent URL (trailing slash / case) & truncated relative prefixes remain allowed
+  assert.deepEqual(
+    evaluateMergeSafetyGuard(
+      { type: "file", name: "https://Example.com/docs/README.md/" },
+      { type: "file", name: "https://example.com/docs/README.md" }
+    ),
+    { allowed: true, reason: null }
+  );
+  assert.deepEqual(
+    evaluateMergeSafetyGuard(
+      { type: "file", name: ".../scripts/graph-linker.mjs" },
+      { type: "file", name: "skill/agentmemory-graph-linker/scripts/graph-linker.mjs" }
+    ),
+    { allowed: true, reason: null }
+  );
+
+  const nodes = [
+    { id: "hub1", type: "concept", name: "Docs Hub", aliases: [], sourceObservationIds: ["o1"] },
+    {
+      id: "url_mod",
+      type: "file",
+      name: "https://raw.githubusercontent.com/org/repo/main/Modding/README.md",
+      aliases: [],
+      sourceObservationIds: ["o1"]
+    },
+    {
+      id: "url_root",
+      type: "file",
+      name: "https://raw.githubusercontent.com/org/repo/main/README.md",
+      aliases: [],
+      sourceObservationIds: ["o1"]
+    },
+    {
+      id: "rel_sub",
+      type: "file",
+      name: "$(getconf DARWIN_USER_CACHE_DIR)/ext/file.kbdx",
+      aliases: [],
+      sourceObservationIds: ["o1"]
+    },
+    {
+      id: "rel_top",
+      type: "file",
+      name: "$(getconf DARWIN_USER_CACHE_DIR)/file.kbdx",
+      aliases: [],
+      sourceObservationIds: ["o1"]
+    }
+  ];
+  const edges = nodes
+    .filter((n) => n.id !== "hub1")
+    .map((n, idx) => ({
+      id: `eu_${idx}`,
+      sourceNodeId: n.id,
+      targetNodeId: "hub1",
+      type: "related_to",
+      weight: 0.7,
+      isLatest: true
+    }));
+
+  const engine = createSemanticMockEngine({ nodes, edges });
+  const scan = await findSemanticDuplicateCandidates({ engine }, { minScore: 0.3, compact: false });
+  const pairIds = new Set(scan.candidates.map((c) => [c.nodeA.id, c.nodeB.id].sort().join("|")));
+  assert.equal(pairIds.has("url_mod|url_root"), false);
+  assert.equal(pairIds.has("rel_sub|rel_top"), false);
+  assert.equal(scan.autoSafePlan.length, 0);
 });
