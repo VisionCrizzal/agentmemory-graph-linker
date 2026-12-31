@@ -1,4 +1,4 @@
-# AgentMemory Knowledge Graph Linker Reference (v4.7.0)
+# AgentMemory Knowledge Graph Linker Reference (v4.7.1 — Break of Dawn)
 
 ## 1. The `maxReads: 4096` KV Budget Architecture
 
@@ -134,15 +134,15 @@ In AgentMemory, every node and edge lives across **5 synchronized KV layers** in
 ### Verification Gate (`--verify-json [--strict]`)
 `runVerifyJson` & `evaluateVerifyInvariants` run a non-destructive read-only sweep combining `POST /agentmemory/graph/query` (`limit: 500`), `GET /agentmemory/graph/index`, `GET /agentmemory/graph/stats`, `performGraphAudit`, `estimateSubgraphReadCost`, and `maintenance.lock` status:
 - Counts non-self-loop global degrees separately from `selfLoopCount` and splits `unlinkedCount` into `trulyIsolatedViewCount` (`nonSelfDeg === 0`) and `viewOnlyUnlinkedCount` (`nonSelfDeg >= 1`).
-- Returns `{ status: "verified" | "failed", version: "4.7.0", strict, invariants: { unlinkedCount, trulyIsolatedViewCount, viewOnlyUnlinkedCount, globalDeg0Count, selfLoopCount, incompleteRecords, inventoryCountMatch, nodesRootDelta, edgesRootDelta, coverageSessionsCount, auditReducible, truncated, pageTruncated, fromSnapshot, snapshotStale, budgetSource, budgetExhausted, estimatedReads, maxReads, headroomReads, maintenanceLockActive, coverage, indexState, indexReady, indexSchema, singleScopeBytes, viewNodes, viewEdges, totalStoreNodes, totalStoreEdges, ... }, checks: { viewLinked, noTrulyIsolatedInView, globalConnected, noSelfLoops, indexComplete, inventoryConsistent, auditClean, untruncated, budgetWithinLimit, strictBudgetOk, indexReady, maintenanceUnlocked } }`.
+- Returns `{ status: "verified" | "failed", version: "4.7.1", strict, invariants: { unlinkedCount, trulyIsolatedViewCount, viewOnlyUnlinkedCount, globalDeg0Count, selfLoopCount, incompleteRecords, inventoryCountMatch, nodesRootDelta, edgesRootDelta, coverageSessionsCount, auditReducible, truncated, pageTruncated, fromSnapshot, snapshotStale, budgetSource, budgetExhausted, estimatedReads, maxReads, headroomReads, maintenanceLockActive, coverage, indexState, indexReady, indexSchema, singleScopeBytes, viewNodes, viewEdges, totalStoreNodes, totalStoreEdges, ... }, checks: { viewLinked, noTrulyIsolatedInView, globalConnected, noSelfLoops, indexComplete, inventoryConsistent, auditClean, untruncated, budgetWithinLimit, strictBudgetOk, indexReady, maintenanceUnlocked } }`.
 - Exits `0` iff `trulyIsolatedViewCount === 0 && globalDeg0Count === 0 && selfLoopCount === 0 && incompleteRecords === 0 && inventoryCountMatch !== false && auditReducible === 0 && (!strict || !budgetExhausted)` (keeps legacy `viewLinked` fallback when `trulyIsolatedViewCount` is omitted); otherwise exits `1`.
 - Note on `@agentmemory/agentmemory` pagination, `0.9.39` snapshot overview, and read budget: on `0.9.39+`, unfiltered `POST /agentmemory/graph/query { limit: 500 }` returns `fromSnapshot: true` (top-500 ranked hubs in O(1) snapshot reads). `runVerifyJson` and `edge-compactor.mjs` explicitly probe `{ limit: 500, overview: false }` to measure `GraphIndexReader` `4096`-read budget on the inventory page (`budgetSource: "inventory_page"`), preventing top-500 snapshot hubs from false-failing `--strict` or triggering unintended hub compaction.
 
 ---
 
-## 7. Real `iii-engine` RAM, `0.9.35–0.9.40` Compatibility & Extraction Optimization (`--optimize-ram`, `--reclaim-dead`, `--heal`)
+## 7. Real `iii-engine` RAM, `0.9.35–0.9.41` Compatibility & Extraction Optimization (`--optimize-ram`, `--reclaim-dead`, `--heal`)
 
-Why AgentMemory grows in RAM/disk and drops frames on `@agentmemory/agentmemory@0.9.35–0.9.40` (`iii 0.25.1`):
+Why AgentMemory grows in RAM/disk and drops frames on `@agentmemory/agentmemory@0.9.35–0.9.41` (`iii 0.25.1`):
 - `state_store.db` is loaded completely into `state-0.22.22` worker RAM (~4x JSON-to-Rust expansion). Deleting nodes/edges historically overwrote `record:*` with tombstones and retained empty posting roots.
 - `worker-compose.yaml` sets `AGENTMEMORY_DATA_DIR=~/Library/Application Support/agentmemory`, while `graph-linker` / `smart-router` write `~/.agentmemory/maintenance.lock`.
 - `state::list_keys` on unsharded legacy `schema: 2` retrieval data exceeded the 64 MiB (`67108864` byte) `iii` WebSocket limit (`schema: 3` sharded retrieval data across 64 scopes, and `schema: 5` further compacts digests, inline postings, and derived record postings).
@@ -177,6 +177,16 @@ Additional v4.5 router hardening:
 ---
 
 ## 9. Changelog
+
+### v4.7.1 — "Break of Dawn" (2027-01-01) — Full `@agentmemory/agentmemory@0.9.41` Compatibility & Updated 11-Anchor Dist Patches
+- **New `0.9.41` Provenance Scope (`GRAPH_SCOPES` / `isGraphScope`)**: Registered `"mem:graph:sources"` (`KV.graphSources`, introduced in `0.9.41`) so graph-scope pinning and inspection stay 100% aligned with `schema: 5` on `0.9.41`.
+- **Full 11-Anchor `applyDistContentPatches` Parity for `0.9.41` (with `0.9.35–0.9.40` Backward Compatibility)**:
+  - `maxReads4096`: Extended to patch `0.9.41`'s `GRAPH_OVERVIEW_BYTES` and `8 * 1024 * 1024` `createGraphIndexReader` / `const budget` blocks cleanly to `maxReads: 4096`.
+  - `parseAttrsXmlDecode`: Recognized `0.9.41`'s native `decodeXmlText(...)` inside `parseAttrs(raw)` as `already_patched` without redundant rewriting.
+  - `parseTemporalXmlDecode`: Added `parseTemporalBlock(...)` (`0.9.41`) XML-entity decoding while preserving `rejectedNames`, `rejectedEntityReason`, and `countRejectedEntity`.
+  - `heuristicNoiseFilter` & `heuristicNoOrphans`: Added `brain/<uuid>/scratch` blocking to `nodeFor` and updated orphan filtering for `0.9.41`'s `extractGraphHeuristics(observations, ambiguous, deferConceptFolding)` wrapper.
+  - `llmNoOrphans`, `graphExtractAuditCap`, `sessionStoppedWatermark`, and `extractBatchLockGuard`: Updated anchors for `0.9.41`'s `llmPass(prompt, ..., nodes, conceptAliases, hardDeadline)`, `recordAudit(..., { nodesRejected: rejected })`, `if (isGraphAutoExtractEnabled()) fireVoid("mem::graph-extract", ...)` (preserving `AGENTMEMORY_GRAPH_AUTO_EXTRACT=false` and `await nameSession`), and mid-flight `extractBatch` (`rejected: {}`) / `extractAll` lock guards.
+- **Version Bump & Tests**: Bumped `VERSION` / `PLANNER_VERSION` to `"4.7.1"` ("Break of Dawn") and added dedicated `v4.7.1` `0.9.41` dist-patch & scope unit tests.
 
 ### v4.7.0 (2026-12-26) — Closed-Loop `--prune`, URL/Subpath Merge Safety, Dead Manifest Reclamation, Transient-Pending Retries & Smart Router v4.5
 - **Built-In Scratch/Hallucination Pruning in `--maintain` (`runMaintainCycle`)**: Wired `executePrune(engine, { days, includeStale: false, includeHallucinations: true })` into `--maintain` right after `--auto-safe` merges and BEFORE `beautifyPass1`, so transient scratch nodes (e.g. `workspace`, `brain/<uuid>/scratch`) never cause `--maintain` to fail strict verification and any neighbor orphaned by pruning is reconnected automatically. Surfaced `steps.prune`, `deltaSummary.prunedScratchCount`, and `deltaSummary.orphanManifestReclaimed`.

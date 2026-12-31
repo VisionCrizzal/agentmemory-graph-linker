@@ -1,6 +1,6 @@
 #!/usr/bin/env node
 /**
- * AgentMemory Knowledge Graph Linker, Beautifier, Cleaner, Deduplicator & Healer (v4.7.0)
+ * AgentMemory Knowledge Graph Linker, Beautifier, Cleaner, Deduplicator & Healer (v4.7.1 — Break of Dawn)
  * Hybrid Neuro-Symbolic / Verification-First & Token-Efficient Graph Toolkit for Antigravity
  *
  * Usage:
@@ -58,7 +58,7 @@ import {
   runApplyAndCompactCycle
 } from "./semantic-planner.mjs";
 
-const VERSION = "4.7.0";
+const VERSION = "4.7.1";
 
 const USAGE_TEXT = `AgentMemory Graph Linker v${VERSION}
 Usage:
@@ -229,6 +229,7 @@ const CONTROL_EDGE_TYPES = new Set([
 ]);
 
 const GRAPH_SCOPES = new Set([
+  "mem:graph:sources",
   "mem:graph:nodes",
   "mem:graph:edges",
   "mem:graph:edge-history",
@@ -3449,14 +3450,14 @@ function applyDistContentPatches(rawContent) {
   const filePatches = {};
   for (const key of DIST_PATCH_KEYS) filePatches[key] = "pattern_not_found";
 
-  // 1. maxReads: 4096 + maxBytes: 8 MiB (0.9.35–0.9.38 inline & 0.9.39+ const budget / kv reader)
+  // 1. maxReads: 4096 + maxBytes: 8 MiB (0.9.35–0.9.38 inline, 0.9.39–0.9.40 const budget/kv, 0.9.41 GRAPH_OVERVIEW_BYTES)
   if (content.includes("maxReads: 2048")) {
     let next = content.replace(
-      /createGraphIndexReader\((state|kv),\s*\{\s*maxReads:\s*2048,\s*maxBytes:\s*4\s*\*\s*1024\s*\*\s*1024\s*\}\)/g,
+      /createGraphIndexReader\((state|kv),\s*\{\s*maxReads:\s*2048,\s*maxBytes:\s*(?:4\s*\*\s*1024\s*\*\s*1024|8\s*\*\s*1024\s*\*\s*1024|GRAPH_OVERVIEW_BYTES)\s*\}\)/g,
       "createGraphIndexReader($1, {\n\t\t\tmaxReads: 4096,\n\t\t\tmaxBytes: 8 * 1024 * 1024\n\t\t})"
     );
     next = next.replace(
-      /const budget\s*=\s*\{\s*maxReads:\s*2048,\s*maxBytes:\s*4\s*\*\s*1024\s*\*\s*1024\s*\};/g,
+      /const budget\s*=\s*\{\s*maxReads:\s*2048,\s*maxBytes:\s*(?:4\s*\*\s*1024\s*\*\s*1024|GRAPH_OVERVIEW_BYTES)\s*\};/g,
       "const budget = {\n\t\t\tmaxReads: 4096,\n\t\t\tmaxBytes: 8 * 1024 * 1024\n\t\t};"
     );
     if (next !== content) {
@@ -3468,7 +3469,7 @@ function applyDistContentPatches(rawContent) {
     filePatches.maxReads4096 = "already_patched";
   }
 
-  // 2. parseAttrs recursive XML entity decoding
+  // 2. parseAttrs recursive XML entity decoding (0.9.35–0.9.40; native decodeXmlText in 0.9.41+)
   const rawParseAttrs =
     'function parseAttrs(raw) {\n\tconst attrs = {};\n\tconst attrRegex = /([A-Za-z_][\\w:-]*)="([^"]*)"/g;\n\tlet m;\n\twhile ((m = attrRegex.exec(raw)) !== null) attrs[m[1]] = m[2];\n\treturn attrs;\n}';
   const patchedParseAttrs =
@@ -3480,12 +3481,12 @@ function applyDistContentPatches(rawContent) {
     changed = true;
   } else if (
     content.includes("function parseAttrs(raw)") &&
-    content.includes("for (let i = 0; i < 8; i++)")
+    (content.includes("for (let i = 0; i < 8; i++)") || content.includes("decodeXmlText("))
   ) {
     filePatches.parseAttrsXmlDecode = "already_patched";
   }
 
-  // 3. parseTemporalGraphXml XML entity decoding (0.9.35–0.9.39 & 0.9.40+ answerText wrapper)
+  // 3. parseTemporalGraphXml XML entity decoding (0.9.35–0.9.39, 0.9.40 answerText, 0.9.41 parseTemporalBlock)
   const rawTemporalHead = [
     "function parseTemporalGraphXml(xml, observationIds) {",
     "\tconst nodes = [];",
@@ -3525,7 +3526,32 @@ function applyDistContentPatches(rawContent) {
     '\t\tconst aliasRegex = /<alias>([^<]+)<\\/alias>/g;',
     "\t\twhile ((propMatch = aliasRegex.exec(propsBlock)) !== null) aliases.push(propMatch[1]);"
   ].join("\n");
-  const patchedTemporalBody = [
+  const rawTemporalBlock0941 = [
+    "function parseTemporalBlock(xml, observationIds, rejected, now) {",
+    "\tconst nodes = [];",
+    "\tconst edges = [];",
+    "\tconst rejectedNames = /* @__PURE__ */ new Set();",
+    '\tconst entityRegex = /<entity\\s+type="([^"]+)"\\s+name="([^"]+)"[^<>]*?(?:\\/>|>((?:[^<]|<(?!\\/?entity\\b))*)<\\/entity\\s*>)/g;',
+    "\tlet match;",
+    "\twhile ((match = entityRegex.exec(xml)) !== null) {",
+    "\t\tconst type = match[1];",
+    "\t\tconst name = match[2];",
+    "\t\tconst reason = rejectedEntityReason(name, type);",
+    "\t\tif (reason) {",
+    "\t\t\trejectedNames.add(name.trim());",
+    "\t\t\tcountRejectedEntity(rejected, reason);",
+    "\t\t\tcontinue;",
+    "\t\t}",
+    "\t\tconst propsBlock = match[3] ?? \"\";",
+    "\t\tconst properties = {};",
+    "\t\tconst aliases = [];",
+    '\t\tconst propRegex = /<property\\s+key="([^"]+)">([^<]*)<\\/property>/g;',
+    "\t\tlet propMatch;",
+    "\t\twhile ((propMatch = propRegex.exec(propsBlock)) !== null) properties[propMatch[1]] = propMatch[2];",
+    '\t\tconst aliasRegex = /<alias>([^<]+)<\\/alias>/g;',
+    "\t\twhile ((propMatch = aliasRegex.exec(propsBlock)) !== null) if (!rejectedEntityReason(propMatch[1], type)) aliases.push(propMatch[1]);"
+  ].join("\n");
+  const decodeTemporalXmlHelper = [
     "\tconst decodeTemporalXml = (raw) => {",
     '\t\tlet v = String(raw ?? "");',
     "\t\tfor (let i = 0; i < 8; i++) {",
@@ -3534,7 +3560,10 @@ function applyDistContentPatches(rawContent) {
     "\t\t\tv = next;",
     "\t\t}",
     "\t\treturn v;",
-    "\t};",
+    "\t};"
+  ];
+  const patchedTemporalBody = [
+    ...decodeTemporalXmlHelper,
     "\tconst nodes = [];",
     "\tconst edges = [];",
     "\tconst now = (/* @__PURE__ */ new Date()).toISOString();",
@@ -3552,6 +3581,32 @@ function applyDistContentPatches(rawContent) {
     '\t\tconst aliasRegex = /<alias>([^<]+)<\\/alias>/g;',
     "\t\twhile ((propMatch = aliasRegex.exec(propsBlock)) !== null) aliases.push(decodeTemporalXml(propMatch[1]));"
   ];
+  const patchedTemporalBlock0941 = [
+    "function parseTemporalBlock(xml, observationIds, rejected, now) {",
+    ...decodeTemporalXmlHelper,
+    "\tconst nodes = [];",
+    "\tconst edges = [];",
+    "\tconst rejectedNames = /* @__PURE__ */ new Set();",
+    '\tconst entityRegex = /<entity\\s+type="([^"]+)"\\s+name="([^"]+)"[^<>]*?(?:\\/>|>((?:[^<]|<(?!\\/?entity\\b))*)<\\/entity\\s*>)/g;',
+    "\tlet match;",
+    "\twhile ((match = entityRegex.exec(xml)) !== null) {",
+    "\t\tconst type = decodeTemporalXml(match[1]);",
+    "\t\tconst name = decodeTemporalXml(match[2]);",
+    "\t\tconst reason = rejectedEntityReason(name, type);",
+    "\t\tif (reason) {",
+    "\t\t\trejectedNames.add(name.trim());",
+    "\t\t\tcountRejectedEntity(rejected, reason);",
+    "\t\t\tcontinue;",
+    "\t\t}",
+    "\t\tconst propsBlock = match[3] ?? \"\";",
+    "\t\tconst properties = {};",
+    "\t\tconst aliases = [];",
+    '\t\tconst propRegex = /<property\\s+key="([^"]+)">([^<]*)<\\/property>/g;',
+    "\t\tlet propMatch;",
+    "\t\twhile ((propMatch = propRegex.exec(propsBlock)) !== null) properties[decodeTemporalXml(propMatch[1])] = decodeTemporalXml(propMatch[2]);",
+    '\t\tconst aliasRegex = /<alias>([^<]+)<\\/alias>/g;',
+    "\t\twhile ((propMatch = aliasRegex.exec(propsBlock)) !== null) { const aDecoded = decodeTemporalXml(propMatch[1]); if (!rejectedEntityReason(aDecoded, type)) aliases.push(aDecoded); }"
+  ].join("\n");
   const patchedTemporalHead = [
     "function parseTemporalGraphXml(xml, observationIds) {",
     ...patchedTemporalBody
@@ -3577,6 +3632,11 @@ function applyDistContentPatches(rawContent) {
   ].join("\n");
 
   let temporalPatched = false;
+  if (content.includes(rawTemporalBlock0941)) {
+    content = content.split(rawTemporalBlock0941).join(patchedTemporalBlock0941);
+    temporalPatched = true;
+    changed = true;
+  }
   if (content.includes(rawTemporalHead0940)) {
     content = content.split(rawTemporalHead0940).join(patchedTemporalHead0940);
     temporalPatched = true;
@@ -3601,14 +3661,14 @@ function applyDistContentPatches(rawContent) {
     filePatches.parseTemporalXmlDecode = "already_patched";
   }
 
-  // 4. Guard extractGraphHeuristics against scratch paths, unmapped CJK, Unicode hyphens
+  // 4. Guard extractGraphHeuristics against scratch paths (incl. brain/<uuid>/scratch), unmapped CJK, Unicode hyphens
   const rawHeuristicNodeFor =
     'const nodeFor = (type, name, obsId) => {\n\t\tconst trimmed = name.trim();\n\t\tif (!trimmed) return null;';
   const patchedHeuristicNodeFor = [
     "const nodeFor = (type, name, obsId) => {",
     '\t\tconst trimmed = String(name || "").normalize("NFKC").replace(/[\\u2010\\u2011\\u2012\\u2212\\u00ad]/g, "-").replace(/[\\u200b-\\u200d\\ufeff]/g, "").replace(/\\s+/g, " ").trim();',
     "\t\tif (!trimmed) return null;",
-    '\t\tif (trimmed.includes("/.system_generated/") || trimmed.includes("/.user_uploaded/") || /^media_\\d+_[0-9a-f]+\\.[a-z0-9]+$/i.test(trimmed) || /^task-\\d+\\.log$/i.test(trimmed) || /^steps\\/\\d+\\/output\\.txt$/i.test(trimmed) || /^obs_[a-z0-9_]+$/i.test(trimmed) || /^cap_[a-z0-9_]+$/i.test(trimmed) || trimmed.startsWith("/tmp/") || trimmed.startsWith("/private/tmp/") || trimmed.includes("/var/folders/") || trimmed === "workspace") return null;',
+    '\t\tif (trimmed.includes("/.system_generated/") || trimmed.includes("/.user_uploaded/") || /\\/\\.gemini\\/antigravity\\/brain\\/[0-9a-f-]{8,}\\/scratch(?:\\/|$)/i.test(trimmed) || /^media_\\d+_[0-9a-f]+\\.[a-z0-9]+$/i.test(trimmed) || /^task-\\d+\\.log$/i.test(trimmed) || /^steps\\/\\d+\\/output\\.txt$/i.test(trimmed) || /^obs_[a-z0-9_]+$/i.test(trimmed) || /^cap_[a-z0-9_]+$/i.test(trimmed) || trimmed.startsWith("/tmp/") || trimmed.startsWith("/private/tmp/") || trimmed.includes("/var/folders/") || trimmed === "workspace") return null;',
     "\t\tif (/[\\u4e00-\\u9fff\\u3400-\\u4dbf\\u3040-\\u30ff\\uac00-\\ud7af]/.test(trimmed)) return null;"
   ].join("\n");
   if (content.includes(rawHeuristicNodeFor) && !content.includes("/.system_generated/")) {
@@ -3622,7 +3682,7 @@ function applyDistContentPatches(rawContent) {
     filePatches.heuristicNoiseFilter = "already_patched";
   }
 
-  // 5. Filter degree-0 heuristic orphans
+  // 5. Filter degree-0 heuristic orphans (0.9.35–0.9.40 inline & 0.9.41 extractGraphHeuristics wrapper)
   const rawHeuristicReturn =
     '\t\tfor (let i = 0; i + 1 < fileNodes.length; i++) link(fileNodes[i], fileNodes[i + 1]);\n\t}\n\treturn {\n\t\tnodes,\n\t\tedges\n\t};';
   const patchedHeuristicReturn = [
@@ -3638,7 +3698,36 @@ function applyDistContentPatches(rawContent) {
     "\t\tedges",
     "\t};"
   ].join("\n");
-  if (content.includes(rawHeuristicReturn)) {
+  const rawHeuristicReturn0941 = [
+    "function extractGraphHeuristics(observations, ambiguous = /* @__PURE__ */ new Set(), deferConceptFolding = false) {",
+    "\tconst { rows, ...result } = collectHeuristicNodes(observations, ambiguous, deferConceptFolding);",
+    "\treturn {",
+    "\t\t...result,",
+    "\t\tedges: heuristicEdges(rows)",
+    "\t};",
+    "}"
+  ].join("\n");
+  const patchedHeuristicReturn0941 = [
+    "function extractGraphHeuristics(observations, ambiguous = /* @__PURE__ */ new Set(), deferConceptFolding = false) {",
+    "\tconst { rows, ...result } = collectHeuristicNodes(observations, ambiguous, deferConceptFolding);",
+    "\tconst edges = heuristicEdges(rows);",
+    "\tconst linkedHeuristicIds = new Set();",
+    "\tfor (const edge of edges) {",
+    "\t\tlinkedHeuristicIds.add(edge.sourceNodeId);",
+    "\t\tlinkedHeuristicIds.add(edge.targetNodeId);",
+    "\t}",
+    "\treturn {",
+    "\t\t...result,",
+    "\t\tnodes: Array.isArray(result.nodes) ? result.nodes.filter((n) => linkedHeuristicIds.has(n.id)) : result.nodes,",
+    "\t\tedges",
+    "\t};",
+    "}"
+  ].join("\n");
+  if (content.includes(rawHeuristicReturn0941)) {
+    content = content.split(rawHeuristicReturn0941).join(patchedHeuristicReturn0941);
+    filePatches.heuristicNoOrphans = "patched_heuristic_no_orphans";
+    changed = true;
+  } else if (content.includes(rawHeuristicReturn)) {
     content = content.split(rawHeuristicReturn).join(patchedHeuristicReturn);
     filePatches.heuristicNoOrphans = "patched_heuristic_no_orphans";
     changed = true;
@@ -3740,7 +3829,29 @@ function applyDistContentPatches(rawContent) {
     "\t\t\t\tedges = edges.concat(parsed.edges);",
     "\t\t\t}"
   ].join("\n");
-  if (content.includes(rawParseXmlConcat0940) && !content.includes("linkedParsedIds")) {
+  const rawParseXmlConcat0941 = [
+    '\t\t\tconst parsed = await llmPass(prompt, obsIds.map((id) => repeated.has(id) ? "" : id), nodes, conceptAliases, hardDeadline);',
+    "\t\t\tnodes = nodes.concat(parsed.nodes);",
+    "\t\t\tedges = edges.concat(parsed.edges);"
+  ].join("\n");
+  const patchedParseXmlConcat0941 = [
+    '\t\t\tconst parsed = await llmPass(prompt, obsIds.map((id) => repeated.has(id) ? "" : id), nodes, conceptAliases, hardDeadline);',
+    '\t\t\tconst isDirectXmlBatch = Array.isArray(observations) && observations.some((o) => o && o.title === "DIRECT_GRAPH_XML");',
+    "\t\t\tif (isDirectXmlBatch) {",
+    "\t\t\t\tnodes = nodes.concat(parsed.nodes);",
+    "\t\t\t\tedges = edges.concat(parsed.edges);",
+    "\t\t\t} else {",
+    "\t\t\t\tconst linkedParsedIds = new Set();",
+    "\t\t\t\tfor (const edge of parsed.edges) { linkedParsedIds.add(edge.sourceNodeId); linkedParsedIds.add(edge.targetNodeId); }",
+    "\t\t\t\tnodes = nodes.concat(parsed.nodes.filter((n) => linkedParsedIds.has(n.id)));",
+    "\t\t\t\tedges = edges.concat(parsed.edges);",
+    "\t\t\t}"
+  ].join("\n");
+  if (content.includes(rawParseXmlConcat0941) && !content.includes("linkedParsedIds")) {
+    content = content.split(rawParseXmlConcat0941).join(patchedParseXmlConcat0941);
+    filePatches.llmNoOrphans = "patched_llm_no_orphans";
+    changed = true;
+  } else if (content.includes(rawParseXmlConcat0940) && !content.includes("linkedParsedIds")) {
     content = content.split(rawParseXmlConcat0940).join(patchedParseXmlConcat0940);
     filePatches.llmNoOrphans = "patched_llm_no_orphans";
     changed = true;
@@ -3761,7 +3872,15 @@ function applyDistContentPatches(rawContent) {
     '\t\tawait recordAudit(kv, "observe", "mem::graph-extract", obsIds, {\n\t\t\tnodesExtracted: counts.nodes,\n\t\t\tedgesExtracted: counts.edges\n\t\t});';
   const patchedGraphExtractAudit0940 =
     '\t\tawait recordAudit(kv, "observe", "mem::graph-extract", obsIds.slice(-32), {\n\t\t\tnodesExtracted: counts.nodes,\n\t\t\tedgesExtracted: counts.edges,\n\t\t\ttotalObsCount: obsIds.length\n\t\t});';
-  if (content.includes(rawGraphExtractAudit0940)) {
+  const rawGraphExtractAudit0941 =
+    '\t\tawait recordAudit(kv, "observe", "mem::graph-extract", obsIds, {\n\t\t\tnodesExtracted: counts.nodes,\n\t\t\tedgesExtracted: counts.edges,\n\t\t\tnodesRejected: rejected\n\t\t});';
+  const patchedGraphExtractAudit0941 =
+    '\t\tawait recordAudit(kv, "observe", "mem::graph-extract", obsIds.slice(-32), {\n\t\t\tnodesExtracted: counts.nodes,\n\t\t\tedgesExtracted: counts.edges,\n\t\t\tnodesRejected: rejected,\n\t\t\ttotalObsCount: obsIds.length\n\t\t});';
+  if (content.includes(rawGraphExtractAudit0941)) {
+    content = content.split(rawGraphExtractAudit0941).join(patchedGraphExtractAudit0941);
+    filePatches.graphExtractAuditCap = "patched_graph_extract_audit_cap_32";
+    changed = true;
+  } else if (content.includes(rawGraphExtractAudit0940)) {
     content = content.split(rawGraphExtractAudit0940).join(patchedGraphExtractAudit0940);
     filePatches.graphExtractAuditCap = "patched_graph_extract_audit_cap_32";
     changed = true;
@@ -3776,13 +3895,15 @@ function applyDistContentPatches(rawContent) {
     filePatches.graphExtractAuditCap = "already_patched";
   }
 
-  // 10. Dual-path maintenance.lock in event::session::stopped (+ legacy graph_wm watermark for 0.9.35–0.9.39; 0.9.40+ uses native mem:graph:coverage)
+  // 10. Dual-path maintenance.lock in event::session::stopped (+ legacy graph_wm watermark for 0.9.35–0.9.39; 0.9.40+ uses native mem:graph:coverage; 0.9.41+ honors isGraphAutoExtractEnabled)
   const rawSessionStopped =
     '\t\ttry {\n\t\t\tconst compressed = (await kv.list(KV.observations(data.sessionId))).filter((o) => o.title);\n\t\t\tif (compressed.length > 0) fireVoid("mem::graph-extract", { observations: compressed });\n\t\t} catch (err) {';
   const rawSessionStopped0939 =
     '\t\ttry {\n\t\t\tconst compressed = (await kv.list(KV.observations(data.sessionId))).filter((o) => o.title);\n\t\t\tif (compressed.length > 0) fireVoid("mem::graph-extract", { observations: compressed });\n\t\t\tawait nameSession(kv, data.sessionId);\n\t\t} catch (err) {';
   const rawSessionStopped0940 =
     '\t\tfireVoid("mem::graph-extract", { sessionId: data.sessionId });\n\t\ttry {\n\t\t\tawait nameSession(kv, data.sessionId);';
+  const rawSessionStopped0941 =
+    '\t\tif (isGraphAutoExtractEnabled()) fireVoid("mem::graph-extract", { sessionId: data.sessionId });\n\t\ttry {\n\t\t\tawait nameSession(kv, data.sessionId);';
   const v41SessionStoppedHeader = [
     "\t\ttry {",
     '\t\t\tconst lockFile = join(process.env["AGENTMEMORY_DATA_DIR"] || join(homedir(), ".agentmemory"), "maintenance.lock");',
@@ -3831,10 +3952,25 @@ function applyDistContentPatches(rawContent) {
     "\t\ttry {",
     "\t\t\tawait nameSession(kv, data.sessionId);"
   ].join("\n");
+  const v471SessionStopped0941Full = [
+    "\t\tif (isGraphAutoExtractEnabled()) {",
+    '\t\t\tconst lockFile = join(process.env["AGENTMEMORY_DATA_DIR"] || join(homedir(), ".agentmemory"), "maintenance.lock");',
+    '\t\t\tconst homeLockFile = join(homedir(), ".agentmemory", "maintenance.lock");',
+    "\t\t\tif (!existsSync(lockFile) && !existsSync(homeLockFile)) {",
+    '\t\t\t\tfireVoid("mem::graph-extract", { sessionId: data.sessionId });',
+    "\t\t\t}",
+    "\t\t}",
+    "\t\ttry {",
+    "\t\t\tawait nameSession(kv, data.sessionId);"
+  ].join("\n");
 
   if (content.includes(v41SessionStoppedHeader)) {
     content = content.split(v41SessionStoppedHeader).join(v43SessionStoppedHeader);
     filePatches.sessionStoppedWatermark = "upgraded_session_stopped_watermark_dual_path";
+    changed = true;
+  } else if (content.includes(rawSessionStopped0941)) {
+    content = content.split(rawSessionStopped0941).join(v471SessionStopped0941Full);
+    filePatches.sessionStoppedWatermark = "patched_session_stopped_watermark";
     changed = true;
   } else if (content.includes(rawSessionStopped0940)) {
     content = content.split(rawSessionStopped0940).join(v455SessionStopped0940Full);
@@ -3863,6 +3999,15 @@ function applyDistContentPatches(rawContent) {
     '\t\tif (!isDirectXmlPersist && (existsSync(persistLockFile) || existsSync(persistHomeLockFile))) return { nodes: 0, edges: 0, newNodes: 0, newEdges: 0, outcome: "maintenance_locked" };',
     "\t\tconst { newNodeCount, newEdgeCount } = await persistGraphDelta(kv, nodes, edges);"
   ].join("\n");
+  const rawExtractBatchPersist0941 =
+    "\t\tconst { newNodeCount, newEdgeCount, heuristicCount = 0 } = extracted ? await persistGraphDelta(kv, nodes, edges, {";
+  const patchedExtractBatchPersist0941 = [
+    '\t\tconst isDirectXmlPersist = Array.isArray(observations) && observations.some((o) => o && o.title === "DIRECT_GRAPH_XML");',
+    '\t\tconst persistLockFile = join(process.env["AGENTMEMORY_DATA_DIR"] || join(homedir(), ".agentmemory"), "maintenance.lock");',
+    '\t\tconst persistHomeLockFile = join(homedir(), ".agentmemory", "maintenance.lock");',
+    '\t\tif (!isDirectXmlPersist && (existsSync(persistLockFile) || existsSync(persistHomeLockFile))) return { nodes: 0, edges: 0, newNodes: 0, newEdges: 0, rejected: {}, outcome: "maintenance_locked" };',
+    "\t\tconst { newNodeCount, newEdgeCount, heuristicCount = 0 } = extracted ? await persistGraphDelta(kv, nodes, edges, {"
+  ].join("\n");
   const rawExtractAllLoop0940 = [
     "\t\tfor (const batch of batches) {",
     "\t\t\tif ((done > 0 || mayStopFirst) && deadline !== void 0 && Date.now() >= deadline) break;",
@@ -3880,14 +4025,39 @@ function applyDistContentPatches(rawContent) {
     "\t\t\t\tconst result = await extractBatch(kv, batch.observations, batch.prompt, hardDeadline);",
     '\t\t\t\tif (result.outcome === "maintenance_locked") break;'
   ].join("\n");
+  const rawExtractAllLoop0941 = [
+    "\t\tfor (const batch of batches) {",
+    "\t\t\tif ((done > 0 || mayStopFirst) && deadline !== void 0 && Date.now() >= deadline) break;",
+    "\t\t\ttry {",
+    "\t\t\t\tconst result = await extractBatch(kv, batch.observations, batch.prompt, repeated, ambiguous, hardDeadline);"
+  ].join("\n");
+  const patchedExtractAllLoop0941 = [
+    "\t\tfor (const batch of batches) {",
+    "\t\t\tif ((done > 0 || mayStopFirst) && deadline !== void 0 && Date.now() >= deadline) break;",
+    '\t\t\tconst isDirectXmlLoop = Array.isArray(batch.observations) && batch.observations.some((o) => o && o.title === "DIRECT_GRAPH_XML");',
+    '\t\t\tconst loopLockFile = join(process.env["AGENTMEMORY_DATA_DIR"] || join(homedir(), ".agentmemory"), "maintenance.lock");',
+    '\t\t\tconst loopHomeLockFile = join(homedir(), ".agentmemory", "maintenance.lock");',
+    "\t\t\tif (!isDirectXmlLoop && (existsSync(loopLockFile) || existsSync(loopHomeLockFile))) break;",
+    "\t\t\ttry {",
+    "\t\t\t\tconst result = await extractBatch(kv, batch.observations, batch.prompt, repeated, ambiguous, hardDeadline);",
+    '\t\t\t\tif (result.outcome === "maintenance_locked") break;'
+  ].join("\n");
 
   let extractBatchLockMutated = false;
-  if (content.includes(rawExtractBatchPersist0940) && !content.includes("isDirectXmlPersist")) {
+  if (content.includes(rawExtractBatchPersist0941) && !content.includes("isDirectXmlPersist")) {
+    content = content.split(rawExtractBatchPersist0941).join(patchedExtractBatchPersist0941);
+    extractBatchLockMutated = true;
+    changed = true;
+  } else if (content.includes(rawExtractBatchPersist0940) && !content.includes("isDirectXmlPersist")) {
     content = content.split(rawExtractBatchPersist0940).join(patchedExtractBatchPersist0940);
     extractBatchLockMutated = true;
     changed = true;
   }
-  if (content.includes(rawExtractAllLoop0940) && !content.includes("isDirectXmlLoop")) {
+  if (content.includes(rawExtractAllLoop0941) && !content.includes("isDirectXmlLoop")) {
+    content = content.split(rawExtractAllLoop0941).join(patchedExtractAllLoop0941);
+    extractBatchLockMutated = true;
+    changed = true;
+  } else if (content.includes(rawExtractAllLoop0940) && !content.includes("isDirectXmlLoop")) {
     content = content.split(rawExtractAllLoop0940).join(patchedExtractAllLoop0940);
     extractBatchLockMutated = true;
     changed = true;

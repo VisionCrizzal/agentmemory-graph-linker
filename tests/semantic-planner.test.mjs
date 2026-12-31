@@ -640,8 +640,8 @@ test("runApplyAndCompactCycle executes autoSafe merges, temporal links, edge com
   }
 });
 
-test("v4.7.0 PLANNER_VERSION and applySemanticMergePlan clean composite mem:graph:membership keys", async () => {
-  assert.equal(PLANNER_VERSION, "4.7.0");
+test("v4.7.1 PLANNER_VERSION and applySemanticMergePlan clean composite mem:graph:membership keys", async () => {
+  assert.equal(PLANNER_VERSION, "4.7.1");
 
   const nodes = [
     { id: "gn_keep", type: "concept", name: "KeepNode", aliases: [], sourceObservationIds: ["o1"], properties: {} },

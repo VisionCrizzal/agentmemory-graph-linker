@@ -1,4 +1,4 @@
-# AgentMemory Knowledge Graph Linker, Semantic Planner, Edge Compactor & Smart AI Router (v4.7.0)
+# AgentMemory Knowledge Graph Linker, Semantic Planner, Edge Compactor & Smart AI Router (v4.7.1 — Break of Dawn)
 
 [![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](./LICENSE)
 [![Companion for AgentMemory](https://img.shields.io/badge/Companion%20For-rohitg00%2Fagentmemory-blue.svg)](https://github.com/rohitg00/agentmemory)
@@ -8,17 +8,17 @@
 > [!IMPORTANT]
 > **Prerequisite / Ecosystem Requirement:**
 > This toolkit is a companion skill built specifically for **[AgentMemory (`rohitg00/agentmemory`)](https://github.com/rohitg00/agentmemory)**.
-> It interacts directly with the `@agentmemory/agentmemory` daemon (`0.9.35–0.9.40`, `iii 0.25.1`), WebSocket (`ws://127.0.0.1:49134`), and Knowledge Graph (`http://localhost:3113/#graph`). You must have [AgentMemory](https://github.com/rohitg00/agentmemory) installed and running to use it.
+> It interacts directly with the `@agentmemory/agentmemory` daemon (`0.9.35–0.9.41`, `iii 0.25.1`), WebSocket (`ws://127.0.0.1:49134`), and Knowledge Graph (`http://localhost:3113/#graph`). You must have [AgentMemory](https://github.com/rohitg00/agentmemory) installed and running to use it.
 
-A **Hybrid Neuro-Symbolic Antigravity Skill (`agentmemory-graph-linker` v4.7.0)** and **Task-Aware Smart AI Router (v4.5)** engineered for **Gemini Helium & Gemini 4 Hydrogen** and `@agentmemory/agentmemory@0.9.35–0.9.40` (compact 64-shard `schema: 5` + full `schema: 2/3/4` backward compatibility). Combines a one-command closed-loop **`--maintain`** cycle (`--dedup -> --clean-self-loops -> --auto-safe -> --prune -> isolated-only --beautify`) with Before/After `deltaSummary`, index-integrity & `mem:graph:coverage` telemetry in `--status`/`--verify-json`, transient-pending read retries, 3-layer concurrent-writer immunity (`extractBatch`/`extractAll` lock guard, quiescence/inventory-drift preflight, and optimistic `revision` conflict fail-fast), `0.9.40` `mem:graph:coverage` & `selfLinksExcluded` support + `0.9.39` `fromSnapshot` vs. `overview: false` budget separation + `snapshotStale` clearing, hard symbolic merge/link safety guardrails (`evaluateMergeSafetyGuard` with URL & relative-subpath root checks, existing-endpoint enforcement, `function`/`file`/`library` plural exclusion), zero-fabrication `runBeautify` (`related_to` `w=0.35–0.4`), `viewOnlyUnlinked`-aware `--verify-json --strict`, zero-token structural audits, page/global read-budget simulation (`maxReads: 4096`), compact noise-filtered synonym/link extraction, safe edge compaction (`edge-compactor.mjs`), zero-tombstone 64-shard + dead `index-manifest` reclamation (`--reclaim-dead`), and gzipped Cold Graveyard rotation & restore.
+A **Hybrid Neuro-Symbolic Antigravity Skill (`agentmemory-graph-linker` v4.7.1 — "Break of Dawn")** and **Task-Aware Smart AI Router (v4.5)** engineered for **Gemini Helium & Gemini 4 Hydrogen** and `@agentmemory/agentmemory@0.9.35–0.9.41` (compact 64-shard `schema: 5` + full `schema: 2/3/4` backward compatibility). Combines full `0.9.41` parity (`mem:graph:sources` provenance scope, `GRAPH_OVERVIEW_BYTES` `maxReads: 4096`, `isGraphAutoExtractEnabled()` lock guard, `parseTemporalBlock` & `extractBatch`/`extractAll` anchors), a one-command closed-loop **`--maintain`** cycle (`--dedup -> --clean-self-loops -> --auto-safe -> --prune -> isolated-only --beautify`) with Before/After `deltaSummary`, index-integrity & `mem:graph:coverage` telemetry in `--status`/`--verify-json`, transient-pending read retries, 3-layer concurrent-writer immunity, hard symbolic merge/link safety guardrails (`evaluateMergeSafetyGuard` with URL & relative-subpath root checks, existing-endpoint enforcement, `function`/`file`/`library` plural exclusion), zero-fabrication `runBeautify` (`related_to` `w=0.35–0.4`), `viewOnlyUnlinked`-aware `--verify-json --strict`, zero-token structural audits, page/global read-budget simulation (`maxReads: 4096`), compact noise-filtered synonym/link extraction, safe edge compaction (`edge-compactor.mjs`), zero-tombstone 64-shard + dead `index-manifest` reclamation (`--reclaim-dead`), and gzipped Cold Graveyard rotation & restore.
 
 ---
 
-## ✨ Key Features (v4.7.0)
+## ✨ Key Features (v4.7.1 — Break of Dawn)
 
 1. **One-Command Closed-Loop Maintenance (`--maintain`) & Accurate Verification Gate (`--verify-json [--strict]`)**:
    - `--maintain [--dry-run] [--compact-graveyard --graveyard-days N] [--target-reads 3750] [--force-view-links] [--full]` runs a lock-protected workflow: dist patches -> temporary lock -> quiescence & inventory-drift preflight (`waitForGraphIndexQuiescence`) -> `--dedup` -> `--clean-self-loops` (`removeSelfLoopEdges`) -> `--auto-safe` merges -> built-in scratch/hallucination `--prune` (`includeStale: false`) -> selective `runBeautify` (only for `globalDeg === 0` unless `--force-view-links`) -> conditional `--compact-edges` -> `--reclaim-dead` (including orphaned `mem:graph:index-manifest` pages when migration is `"ready"`) -> optional `--graveyard-compact` -> guaranteed lock release in `finally` -> `--verify-json --strict`, outputting a structured Before/After `deltaSummary`.
-   - `--verify-json [--strict]` absorbs transient `0.9.40` live-write `control.pending` blips via `fetchGraphIndexWithRetry` / `queryGraph` retries, separates `trulyIsolatedViewCount` (`globalDeg === 0`) from `viewOnlyUnlinkedCount`, checks `selfLoopCount === 0` and `inventoryCountMatch !== false` (`nodesRootDelta`/`edgesRootDelta`), reports `coverageSessionsCount`, separates `fromSnapshot: true` top-500 overviews from `overview: false` inventory read-budget checks, outputs structured JSON (`status: "verified" | "failed"`, `version: "4.7.0"`), and exits `0` iff all invariants & read-budget checks pass.
+   - `--verify-json [--strict]` absorbs transient live-write `control.pending` blips via `fetchGraphIndexWithRetry` / `queryGraph` retries, separates `trulyIsolatedViewCount` (`globalDeg === 0`) from `viewOnlyUnlinkedCount`, checks `selfLoopCount === 0` and `inventoryCountMatch !== false` (`nodesRootDelta`/`edgesRootDelta`), reports `coverageSessionsCount`, separates `fromSnapshot: true` top-500 overviews from `overview: false` inventory read-budget checks, outputs structured JSON (`status: "verified" | "failed"`, `version: "4.7.1"`), and exits `0` iff all invariants & read-budget checks pass.
 2. **Read-Budget Simulator & Page/Global Safe Edge Compaction (`--simulate-budget` & `--compact-edges`)**:
    - Models the `GraphIndexReader` `maxReads: 4096` (`8MB`) read cost across top-500 `pageNodes`, and adds `--global` to simulate or safely compact redundant low-weight `related_to` (`weight <= 0.45`) edges across historical hubs into `graveyard.jsonl` (`estimatedKvRecordsFreed`, dry-run by default; pass `--apply` to execute).
    - Strictly enforces `minDegree >= 2` so compaction never orphans nodes and preserves strong semantic edges (`fixes`, `depends_on`, `imports`, `modifies`, `uses`, or `weight >= 0.8`).
@@ -46,15 +46,15 @@ agentmemory-graph-linker/
 ├── LICENSE                                        # MIT License
 ├── README.md                                      # English Documentation (Default)
 ├── README-VN.md                                   # Vietnamese Documentation (Tiếng Việt)
-├── install.sh                                     # Automated v4.7.0 installer & system patcher (--no-restart supported)
+├── install.sh                                     # Automated v4.7.1 installer & system patcher (--no-restart supported)
 ├── skill/
 │   └── agentmemory-graph-linker/
-│       ├── SKILL.md                               # 2-Rail Helium & Hydrogen Hybrid Neuro-Symbolic skill (v4.7.0)
+│       ├── SKILL.md                               # 2-Rail Helium & Hydrogen Hybrid Neuro-Symbolic skill (v4.7.1)
 │       ├── REFERENCE.md                           # Budget math, 5-layer KV, schema 5/3/2, guardrails & changelog
 │       └── scripts/
-│           ├── graph-linker.mjs                   # Executable CLI, --maintain cycle, --clean-self-loops & verify gate (v4.7.0)
+│           ├── graph-linker.mjs                   # Executable CLI, --maintain cycle, --clean-self-loops & verify gate (v4.7.1)
 │           ├── edge-compactor.mjs                 # Read-budget simulator & page/global safe edge compactor
-│           └── semantic-planner.mjs               # Guarded synonym scoring, alias merging & bi-temporal links (v4.7.0)
+│           └── semantic-planner.mjs               # Guarded synonym scoring, alias merging & bi-temporal links (v4.7.1)
 ├── router/
 │   ├── smart-router.mjs                           # 12-Tier Task-Aware Smart AI Router v4.5 (reads ~/.agentmemory/.env)
 │   └── com.agentmemory.smartrouter.plist.example  # macOS LaunchAgent template
@@ -131,6 +131,9 @@ node "$SCRIPT" --verify-json --strict
 ---
 
 ## 📋 Changelog
+
+- **v4.7.1 — "Break of Dawn" (2027-01-01)**:
+  - **Full `@agentmemory/agentmemory@0.9.41` Compatibility (`mem:graph:sources` + 11-Anchor Dist Patches)**: Added `0.9.41`'s new `mem:graph:sources` provenance scope to `GRAPH_SCOPES` / `isGraphScope`; updated `applyDistContentPatches` for all `0.9.41` bundle signatures while keeping `0.9.35–0.9.40` backward compatibility (`maxReads: 4096` with `GRAPH_OVERVIEW_BYTES`, native `parseAttrs` `decodeXmlText` detection, `parseTemporalBlock` XML decoding, `brain/<uuid>/scratch` + `extractGraphHeuristics` wrapper orphan filter, `llmPass` 5-arg signature, `recordAudit` with `nodesRejected`, `event::session::stopped` lock guard honoring `isGraphAutoExtractEnabled()` + `nameSession`, and mid-flight `extractBatch`/`extractAll` lock guards with `rejected: {}`); bumped `VERSION` / `PLANNER_VERSION` to `"4.7.1"`.
 
 - **v4.7.0 (2026-12-26)**:
   - **Self-Healing `--maintain` (`--prune` before `--beautify`), URL/Subpath Merge Safety, Dead Manifest Reclamation, Transient-Pending Retries & Smart Router v4.5**: Wired scratch/hallucination `--prune` (`includeStale: false`, including `brain/<uuid>/scratch`) into `--maintain` right before `beautifyPass1` (exposing `prunedScratchCount` & `orphanManifestReclaimed` in `deltaSummary`); hardened `classifyPathRoot`/`hasConflictingPathRoots` in `semantic-planner.mjs` to block distinct `https?://` URL paths/origins and distinct multi-segment relative parent dirs; added safe `mem:graph:index-manifest` reclamation to `--reclaim-dead` whenever `migrationJob.state === "ready"`; added `fetchGraphIndexWithRetry` and `queryGraph` transient-pending retries across `--status`, `--verify-json`, `--heal`, and `--logs` (plus `agentmemory-watcher.error.log` and router `503`/timeout/fallback storm diagnostics); upgraded `smart-router.mjs` to **v4.5** (promoting `qwen/qwen3.8-27b` ahead of Gemma 4 in fast tier, `14s` Gemma/Flash-Lite timeouts, `1m -> 3m -> 5m` exponential backoff on `503`/timeout, self-loop stripping, `brain/<uuid>/scratch` gate, and compact single-line error logs).
