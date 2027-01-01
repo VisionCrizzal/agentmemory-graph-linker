@@ -1071,3 +1071,68 @@ test("v4.7.0 hasConflictingPathRoots blocks distinct URL paths/origins and disti
   assert.equal(pairIds.has("rel_sub|rel_top"), false);
   assert.equal(scan.autoSafePlan.length, 0);
 });
+
+test("v4.7.1 applySemanticMergePlan preserves 0.9.41 normalized name-index keys on same-folded merges and cleans distinct aliases", async () => {
+  const nodes = [
+    { id: "gn_keep", type: "concept", name: "Touch Bar", aliases: [], sourceObservationIds: ["o1"], properties: {} },
+    { id: "gn_merge_fold", type: "concept", name: "touch bar", aliases: [], sourceObservationIds: ["o2"], properties: {} },
+    { id: "gn_merge_alias", type: "concept", name: "OldAlias", aliases: [], sourceObservationIds: ["o3"], properties: {} }
+  ];
+  const engine = createSemanticMockEngine({ nodes, edges: [] });
+  await engine.kvSet("mem:graph:name-index", "concept|touch bar", "gn_merge_fold");
+  await engine.kvSet("mem:graph:name-index", "concept|Touch Bar", "gn_keep");
+  await engine.kvSet("mem:graph:name-index", "concept|oldalias", "gn_merge_alias");
+  await engine.kvSet("mem:graph:name-index", "concept|OldAlias", "gn_merge_alias");
+  await engine.kvSet(
+    "mem:graph:membership",
+    JSON.stringify(["mem:graph:name-index", "concept|oldalias"]),
+    { ids: ["gn_merge_alias"] }
+  );
+  await engine.kvSet(
+    "mem:graph:membership",
+    JSON.stringify(["mem:graph:name-index", "concept|OldAlias"]),
+    { ids: ["gn_merge_alias"] }
+  );
+
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "agm-0941-merge-"));
+  const graveyardPath = path.join(tmpDir, "graveyard.jsonl");
+  try {
+    const res1 = await applySemanticMergePlan(
+      { engine, graveyardPath, rebuildSnapshot: async () => {} },
+      [{ keep: "gn_keep", merge: "gn_merge_fold" }],
+      { graveyardPath }
+    );
+    assert.equal(res1.mergedCount, 1);
+    assert.equal(await engine.kvGet("mem:graph:name-index", "concept|touch bar"), "gn_keep");
+    assert.equal(await engine.kvGet("mem:graph:name-index", "concept|Touch Bar"), "gn_keep");
+
+    const res2 = await applySemanticMergePlan(
+      { engine, graveyardPath, rebuildSnapshot: async () => {} },
+      [{ keep: "gn_keep", merge: "gn_merge_alias", canonicalName: "Mac Touch Bar", force: true }],
+      { graveyardPath }
+    );
+    assert.equal(res2.mergedCount, 1);
+    assert.equal(await engine.kvGet("mem:graph:name-index", "concept|oldalias"), null);
+    assert.equal(await engine.kvGet("mem:graph:name-index", "concept|OldAlias"), null);
+    assert.equal(
+      await engine.kvGet(
+        "mem:graph:membership",
+        JSON.stringify(["mem:graph:name-index", "concept|oldalias"])
+      ),
+      null
+    );
+    assert.equal(
+      await engine.kvGet(
+        "mem:graph:membership",
+        JSON.stringify(["mem:graph:name-index", "concept|OldAlias"])
+      ),
+      null
+    );
+    assert.equal(await engine.kvGet("mem:graph:name-index", "concept|touch bar"), null);
+    assert.equal(await engine.kvGet("mem:graph:name-index", "concept|Touch Bar"), null);
+    assert.equal(await engine.kvGet("mem:graph:name-index", "concept|mac touch bar"), "gn_keep");
+    assert.equal(await engine.kvGet("mem:graph:name-index", "concept|Mac Touch Bar"), "gn_keep");
+  } finally {
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});

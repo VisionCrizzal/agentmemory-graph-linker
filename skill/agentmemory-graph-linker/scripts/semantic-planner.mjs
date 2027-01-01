@@ -70,6 +70,277 @@ const BASE_DIRECT_XML_RELATIONS = new Set([
 
 const UNICODE_ALL_DASHES_REGEX = /[\u2010-\u2015\u2212\u00ad]/g;
 const ZERO_WIDTH_REGEX = /[\u200b-\u200d\ufeff]/g;
+
+/**
+ * Mirrors @agentmemory/agentmemory >= 0.9.41 (PR #2093) entity key normalization
+ * used by mem:graph:name-index for concept & library nodes.
+ */
+export function normalizeEntityKeyName(name) {
+  return String(name ?? "")
+    .normalize("NFKC")
+    .replace(UNICODE_ALL_DASHES_REGEX, "-")
+    .replace(ZERO_WIDTH_REGEX, "")
+    .trim()
+    .toLowerCase();
+}
+
+export function isProjectGraphScoped() {
+  return String(process.env.AGENTMEMORY_GRAPH_SCOPE || "").trim().toLowerCase() === "project";
+}
+
+export function formatGraphProjectPrefix(project) {
+  if (typeof project !== "string") return "";
+  const trimmed = project.trim();
+  if (!trimmed || project !== trimmed) return "";
+  return `${Buffer.byteLength(project, "utf8")}:${project}:`;
+}
+
+export function canonicalNameIndexKey(type, name, projectPrefix = "") {
+  const rawName = String(name ?? "");
+  const normalized =
+    type === "concept" || type === "library"
+      ? normalizeEntityKeyName(rawName) || rawName
+      : rawName;
+  return `${projectPrefix}${type}|${normalized}`;
+}
+
+export function rawNameIndexKey(type, name, projectPrefix = "") {
+  return `${projectPrefix}${type}|${String(name ?? "")}`;
+}
+
+/**
+ * Active mem:graph:name-index keys for a node under the current graph scope
+ * (matches 0.9.41 graphNameRepairs: both canonical normalized key and raw key when distinct).
+ */
+export function activeNameIndexKeysForNode(node, scoped = isProjectGraphScoped()) {
+  if (!node || typeof node.type !== "string" || typeof node.name !== "string") return [];
+  const prefix = scoped ? formatGraphProjectPrefix(node.project) : "";
+  return Array.from(
+    new Set([
+      canonicalNameIndexKey(node.type, node.name, prefix),
+      rawNameIndexKey(node.type, node.name, prefix)
+    ])
+  );
+}
+
+/**
+ * All valid mem:graph:name-index keys a live node may legitimately own
+ * (global canonical + global raw, plus project-prefixed variants if node.project is set).
+ */
+export function expectedNameIndexKeysForNode(node) {
+  if (!node || typeof node.type !== "string" || typeof node.name !== "string") return [];
+  const keys = new Set([
+    canonicalNameIndexKey(node.type, node.name, ""),
+    rawNameIndexKey(node.type, node.name, "")
+  ]);
+  const projPrefix = formatGraphProjectPrefix(node.project);
+  if (projPrefix) {
+    keys.add(canonicalNameIndexKey(node.type, node.name, projPrefix));
+    keys.add(rawNameIndexKey(node.type, node.name, projPrefix));
+  }
+  return Array.from(keys);
+}
+
+/**
+ * All valid mem:graph:edge-key entries a live edge may legitimately own
+ * (global + project-prefixed variant if edge.project is set).
+ */
+export function expectedEdgeKeysForEdge(edge) {
+  if (!edge || !edge.sourceNodeId || !edge.targetNodeId || !edge.type) return [];
+  const base = `${edge.sourceNodeId}|${edge.targetNodeId}|${edge.type}`;
+  const keys = new Set([base]);
+  const projPrefix = formatGraphProjectPrefix(edge.project);
+  if (projPrefix) keys.add(`${projPrefix}${base}`);
+  return Array.from(keys);
+}
+
+export function buildNameIndexOwnerMap(nodes, scoped = isProjectGraphScoped()) {
+  const owners = new Map();
+  for (const node of nodes || []) {
+    if (!node || !node.id || node.stale) continue;
+    for (const key of activeNameIndexKeysForNode(node, scoped)) {
+      let entries = owners.get(key);
+      if (!entries) {
+        entries = new Map();
+        owners.set(key, entries);
+      }
+      entries.set(node.id, node);
+    }
+  }
+  return owners;
+}
+
+function pickNameIndexWinner(key, candidatesMap, scoped = isProjectGraphScoped()) {
+  let winner = null;
+  for (const candidate of candidatesMap.values()) {
+    if (!winner) {
+      winner = candidate;
+      continue;
+    }
+    const candPrefix = scoped ? formatGraphProjectPrefix(candidate.project) : "";
+    const winPrefix = scoped ? formatGraphProjectPrefix(winner.project) : "";
+    const candExact = rawNameIndexKey(candidate.type, candidate.name, candPrefix) === key ? 1 : 0;
+    const winExact = rawNameIndexKey(winner.type, winner.name, winPrefix) === key ? 1 : 0;
+    if (candExact !== winExact) {
+      if (candExact > winExact) winner = candidate;
+    } else if (candidate.id < winner.id) {
+      winner = candidate;
+    }
+  }
+  return winner;
+}
+
+/**
+ * Releases a node's mem:graph:name-index keys (and matching composite mem:graph:membership entries).
+ * If another surviving node in ownerMap still owns a shared canonical key, re-points the key
+ * to the surviving winner instead of deleting it.
+ */
+export async function releaseNodeNameIndexKeys(
+  engine,
+  node,
+  ownerMap = null,
+  { deleteMembership = true, scoped = isProjectGraphScoped() } = {}
+) {
+  if (!node || !node.id) return;
+  const keys = activeNameIndexKeysForNode(node, scoped);
+  const ops = [];
+  for (const key of keys) {
+    let survivingWinner = null;
+    if (ownerMap) {
+      const entries = ownerMap.get(key);
+      if (entries) {
+        entries.delete(node.id);
+        if (entries.size === 0) {
+          ownerMap.delete(key);
+        } else {
+          survivingWinner = pickNameIndexWinner(key, entries, scoped);
+        }
+      }
+    }
+    if (survivingWinner) {
+      ops.push(engine.kvSet("mem:graph:name-index", key, survivingWinner.id).catch(() => {}));
+    } else {
+      ops.push(engine.kvDelete("mem:graph:name-index", key).catch(() => {}));
+      if (deleteMembership) {
+        ops.push(
+          engine
+            .kvDelete("mem:graph:membership", JSON.stringify(["mem:graph:name-index", key]))
+            .catch(() => {})
+        );
+      }
+    }
+  }
+  await Promise.all(ops);
+}
+
+/**
+ * Batch-releases mem:graph:name-index keys for a set of deleted nodes using a pre-filtered
+ * survivingOwnerMap (containing ONLY surviving nodes), deduplicating keys across the batch.
+ */
+export async function releaseDeletedNodesNameIndexKeys(
+  engine,
+  deletedNodes,
+  survivingOwnerMap,
+  { deleteMembership = true, scoped = isProjectGraphScoped(), chunkSize = 24 } = {}
+) {
+  const uniqueKeys = new Set();
+  for (const node of deletedNodes || []) {
+    for (const key of activeNameIndexKeysForNode(node, scoped)) {
+      uniqueKeys.add(key);
+    }
+  }
+  const keyList = Array.from(uniqueKeys);
+  for (let i = 0; i < keyList.length; i += chunkSize) {
+    const slice = keyList.slice(i, i + chunkSize);
+    await Promise.all(
+      slice.flatMap((key) => {
+        const entries = survivingOwnerMap?.get(key);
+        if (entries && entries.size > 0) {
+          const winner = pickNameIndexWinner(key, entries, scoped);
+          if (winner) {
+            return [engine.kvSet("mem:graph:name-index", key, winner.id).catch(() => {})];
+          }
+        }
+        const ops = [engine.kvDelete("mem:graph:name-index", key).catch(() => {})];
+        if (deleteMembership) {
+          ops.push(
+            engine
+              .kvDelete("mem:graph:membership", JSON.stringify(["mem:graph:name-index", key]))
+              .catch(() => {})
+          );
+        }
+        return ops;
+      })
+    );
+  }
+}
+
+export async function setNodeNameIndexKeys(
+  engine,
+  node,
+  ownerMap = null,
+  { scoped = isProjectGraphScoped() } = {}
+) {
+  if (!node || !node.id) return;
+  const keys = activeNameIndexKeysForNode(node, scoped);
+  const ops = [];
+  for (const key of keys) {
+    if (ownerMap) {
+      let entries = ownerMap.get(key);
+      if (!entries) {
+        entries = new Map();
+        ownerMap.set(key, entries);
+      }
+      entries.set(node.id, node);
+    }
+    ops.push(engine.kvSet("mem:graph:name-index", key, node.id));
+  }
+  await Promise.all(ops);
+}
+
+export async function updateNodeNameIndexKeys(
+  engine,
+  oldNode,
+  updatedNode,
+  ownerMap = null,
+  { deleteMembership = true, scoped = isProjectGraphScoped() } = {}
+) {
+  if (!updatedNode || !updatedNode.id) return;
+  const oldKeys = oldNode ? activeNameIndexKeysForNode(oldNode, scoped) : [];
+  const nextKeys = activeNameIndexKeysForNode(updatedNode, scoped);
+  const nextKeySet = new Set(nextKeys);
+  const staleKeys = oldKeys.filter((k) => !nextKeySet.has(k));
+
+  const ops = [];
+  for (const key of staleKeys) {
+    let survivingWinner = null;
+    if (ownerMap && oldNode?.id) {
+      const entries = ownerMap.get(key);
+      if (entries) {
+        entries.delete(oldNode.id);
+        if (entries.size === 0) {
+          ownerMap.delete(key);
+        } else {
+          survivingWinner = pickNameIndexWinner(key, entries, scoped);
+        }
+      }
+    }
+    if (survivingWinner) {
+      ops.push(engine.kvSet("mem:graph:name-index", key, survivingWinner.id).catch(() => {}));
+    } else {
+      ops.push(engine.kvDelete("mem:graph:name-index", key).catch(() => {}));
+      if (deleteMembership) {
+        ops.push(
+          engine
+            .kvDelete("mem:graph:membership", JSON.stringify(["mem:graph:name-index", key]))
+            .catch(() => {})
+        );
+      }
+    }
+  }
+  if (ops.length > 0) await Promise.all(ops);
+  await setNodeNameIndexKeys(engine, updatedNode, ownerMap, { scoped });
+}
 const CJK_REGEX = /[\u4e00-\u9fff\u3400-\u4dbf\u3040-\u30ff\uac00-\ud7af]/;
 const HALLUCINATION_REGEX =
   /\b(invasion\s+german|german\s+invasion|third\s+reich|adolf\s+hitler|nazi\s+party|world\s+war\s+ii|holocaust|soviet\s+invasion|roman\s+empire|medieval\s+europe|napoleonic)\b/i;
@@ -1457,6 +1728,7 @@ export async function applySemanticMergePlan(deps, planItems, options = {}) {
 
   let control = initialControl;
   const nodeById = new Map(allNodes.map((n) => [n.id, structuredClone(n)]));
+  const nameIndexOwners = buildNameIndexOwnerMap(nodeById.values());
   const edgeById = new Map(allEdges.map((e) => [e.id, structuredClone(e)]));
   const edgesByNodeId = new Map();
   for (const e of edgeById.values()) {
@@ -1658,14 +1930,8 @@ export async function applySemanticMergePlan(deps, planItems, options = {}) {
     await Promise.all([
       engine.kvDelete("mem:graph:nodes", mergeNode.id),
       engine.kvDelete("mem:graph:node-degree", mergeNode.id),
-      engine.kvDelete("mem:graph:name-index", `${mergeNode.type}|${mergeNode.name}`).catch(() => {}),
+      releaseNodeNameIndexKeys(engine, mergeNode, nameIndexOwners),
       engine.kvDelete("mem:graph:membership", JSON.stringify(["adjacency", mergeNode.id])).catch(() => {}),
-      engine
-        .kvDelete(
-          "mem:graph:membership",
-          JSON.stringify(["mem:graph:name-index", `${mergeNode.type}|${mergeNode.name}`])
-        )
-        .catch(() => {}),
       engine.kvDelete("mem:graph:membership", mergeNode.id).catch(() => {}),
       ...matchingFacets.map((f) => engine.kvDelete("mem:facets", f.id).catch(() => {}))
     ]);
@@ -1674,11 +1940,6 @@ export async function applySemanticMergePlan(deps, planItems, options = {}) {
     mergedIntoMap.set(mergeNode.id, keepNode.id);
 
     // Update keepNode across all 5 KV layers
-    if (keepNode.name !== finalName) {
-      await engine
-        .kvDelete("mem:graph:name-index", `${keepNode.type}|${keepNode.name}`)
-        .catch(() => {});
-    }
     const updatedKeep = {
       ...keepNode,
       name: finalName,
@@ -1697,7 +1958,7 @@ export async function applySemanticMergePlan(deps, planItems, options = {}) {
 
     await Promise.all([
       engine.kvSet("mem:graph:nodes", keepNode.id, updatedKeep),
-      engine.kvSet("mem:graph:name-index", `${updatedKeep.type}|${updatedKeep.name}`, keepNode.id)
+      updateNodeNameIndexKeys(engine, keepNode, updatedKeep, nameIndexOwners)
     ]);
     if (control && typeof engine.applyRetrievalRecord === "function") {
       const { next } = await engine.applyRetrievalRecord(
@@ -2787,7 +3048,7 @@ export async function applyTemporalLinks(deps, triples, options = {}) {
     };
     await Promise.all([
       engine.kvSet("mem:graph:nodes", newNode.id, newNode),
-      engine.kvSet("mem:graph:name-index", `${newNode.type}|${newNode.name}`, newNode.id),
+      setNodeNameIndexKeys(engine, newNode),
       engine.kvSet("mem:graph:node-degree", newNode.id, 0)
     ]);
     if (control && typeof engine.applyRetrievalRecord === "function") {

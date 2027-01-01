@@ -24,6 +24,13 @@ import {
   recordKey,
   rootKey,
   entryKey,
+  normalizeEntityKeyName,
+  canonicalNameIndexKey,
+  expectedNameIndexKeysForNode,
+  expectedEdgeKeysForEdge,
+  buildNameIndexOwnerMap,
+  releaseDeletedNodesNameIndexKeys,
+  updateNodeNameIndexKeys,
   projectRecord,
   storedRecord,
   storedPostings,
@@ -2833,4 +2840,168 @@ test("v4.7.1 (Break of Dawn) recognizes mem:graph:sources and patches all 11 0.9
   for (const [k, st] of Object.entries(pass2.filePatches)) {
     assert.equal(st, "already_patched", `expected idempotent already_patched on ${k}`);
   }
+});
+
+test("v4.7.1 0.9.41 name-index normalization preserves concept/library folded keys and project prefixes in reclaim-dead", async () => {
+  assert.equal(normalizeEntityKeyName("  Touch\u2013Bar\u200b  "), "touch-bar");
+  assert.equal(canonicalNameIndexKey("concept", "Touch\u2013Bar"), "concept|touch-bar");
+  assert.equal(canonicalNameIndexKey("library", "AgentMemory"), "library|agentmemory");
+  assert.equal(canonicalNameIndexKey("concept", "   "), "concept|   ");
+  assert.equal(canonicalNameIndexKey("file", "/src/App.swift"), "file|/src/App.swift");
+  assert.equal(canonicalNameIndexKey("function", "BuildGraph"), "function|BuildGraph");
+
+  const projNode = { id: "gn_proj", type: "concept", name: "Touch Bar", project: "my-app" };
+  assert.deepEqual(new Set(expectedNameIndexKeysForNode(projNode)), new Set([
+    "concept|touch bar",
+    "concept|Touch Bar",
+    "6:my-app:concept|touch bar",
+    "6:my-app:concept|Touch Bar"
+  ]));
+  assert.deepEqual(
+    new Set(
+      expectedEdgeKeysForEdge({
+        sourceNodeId: "gn_a",
+        targetNodeId: "gn_b",
+        type: "uses",
+        project: "my-app"
+      })
+    ),
+    new Set(["gn_a|gn_b|uses", "6:my-app:gn_a|gn_b|uses"])
+  );
+
+  const buildId = "b_0941_norm";
+  const nodes = [
+    { id: "gn_tb", type: "concept", name: "Touch Bar" },
+    { id: "gn_dash", type: "concept", name: "Real\u2013Time" },
+    { id: "gn_lib", type: "library", name: "AgentMemory", project: "my-app" },
+    { id: "gn_file", type: "file", name: "/src/App.swift" }
+  ];
+  const edges = [
+    { id: "ge_1", sourceNodeId: "gn_tb", targetNodeId: "gn_lib", type: "uses", isLatest: true, project: "my-app" }
+  ];
+  const nameIndex = new Map([
+    // Valid 0.9.41 normalized + legacy raw + project-scoped keys (all MUST be spared)
+    ["concept|touch bar", "gn_tb"],
+    ["concept|Touch Bar", "gn_tb"],
+    ["concept|real-time", "gn_dash"],
+    ["concept|Real\u2013Time", "gn_dash"],
+    ["library|agentmemory", "gn_lib"],
+    ["library|AgentMemory", "gn_lib"],
+    ["6:my-app:library|agentmemory", "gn_lib"],
+    ["file|/src/App.swift", "gn_file"],
+    // True orphans (MUST be reclaimed)
+    ["concept|deleted-concept", "gn_dead_1"],
+    ["file|/src/app.swift", "gn_dead_case_file"]
+  ]);
+  const edgeKeys = new Map([
+    ["gn_tb|gn_lib|uses", "ge_1"],
+    ["6:my-app:gn_tb|gn_lib|uses", "ge_1"],
+    ["gn_tb|gn_dead|uses", "ge_dead"]
+  ]);
+
+  const engine = {
+    async kvList(bucket) {
+      if (bucket === "mem:graph:nodes") return nodes;
+      if (bucket === "mem:graph:edges") return edges;
+      return [];
+    },
+    async kvListKeys(bucket) {
+      if (bucket === "mem:graph:name-index") return Array.from(nameIndex.keys());
+      if (bucket === "mem:graph:edge-key") return Array.from(edgeKeys.keys());
+      return [];
+    },
+    async kvGet(bucket) {
+      if (bucket === "mem:graph:retrieval-control") return { buildId, schema: 5 };
+      return null;
+    },
+    async kvDelete(bucket, key) {
+      if (bucket === "mem:graph:name-index") nameIndex.delete(key);
+      if (bucket === "mem:graph:edge-key") edgeKeys.delete(key);
+    }
+  };
+
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "agm-0941-reclaim-"));
+  const graveyardPath = path.join(tmpDir, "graveyard.jsonl");
+  try {
+    const dry = await reclaimDeadRetrievalAndOrphanKeys(engine, {
+      dryRun: true,
+      graveyardPath,
+      includeArchives: false
+    });
+    assert.equal(dry.orphanNameIndexFound, 2);
+    assert.equal(dry.orphanEdgeKeysFound, 1);
+
+    const live = await reclaimDeadRetrievalAndOrphanKeys(engine, {
+      dryRun: false,
+      graveyardPath,
+      includeArchives: false
+    });
+    assert.equal(live.orphanNameIndexFound, 2);
+    assert.equal(live.orphanEdgeKeysFound, 1);
+    assert.equal(nameIndex.has("concept|touch bar"), true);
+    assert.equal(nameIndex.has("concept|Touch Bar"), true);
+    assert.equal(nameIndex.has("concept|real-time"), true);
+    assert.equal(nameIndex.has("library|agentmemory"), true);
+    assert.equal(nameIndex.has("6:my-app:library|agentmemory"), true);
+    assert.equal(nameIndex.has("file|/src/App.swift"), true);
+    assert.equal(nameIndex.has("concept|deleted-concept"), false);
+    assert.equal(nameIndex.has("file|/src/app.swift"), false);
+    assert.equal(edgeKeys.has("gn_tb|gn_lib|uses"), true);
+    assert.equal(edgeKeys.has("6:my-app:gn_tb|gn_lib|uses"), true);
+    assert.equal(edgeKeys.has("gn_tb|gn_dead|uses"), false);
+  } finally {
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test("v4.7.1 releaseDeletedNodesNameIndexKeys and updateNodeNameIndexKeys preserve shared canonical keys", async () => {
+  const keepNode = { id: "gn_keep", type: "concept", name: "Touch Bar" };
+  const dupNode = { id: "gn_dup", type: "concept", name: "TOUCH BAR" };
+  const soleNode = { id: "gn_sole", type: "concept", name: "Unique Thing" };
+
+  const nameIndex = new Map([
+    ["concept|touch bar", "gn_dup"],
+    ["concept|Touch Bar", "gn_keep"],
+    ["concept|TOUCH BAR", "gn_dup"],
+    ["concept|unique thing", "gn_sole"],
+    ["concept|Unique Thing", "gn_sole"]
+  ]);
+  const membership = new Map([
+    [JSON.stringify(["mem:graph:name-index", "concept|touch bar"]), { ids: ["gn_keep", "gn_dup"] }],
+    [JSON.stringify(["mem:graph:name-index", "concept|TOUCH BAR"]), { ids: ["gn_dup"] }],
+    [JSON.stringify(["mem:graph:name-index", "concept|unique thing"]), { ids: ["gn_sole"] }],
+    [JSON.stringify(["mem:graph:name-index", "concept|Unique Thing"]), { ids: ["gn_sole"] }]
+  ]);
+
+  const engine = {
+    async kvSet(bucket, key, value) {
+      if (bucket === "mem:graph:name-index") nameIndex.set(key, value);
+    },
+    async kvDelete(bucket, key) {
+      if (bucket === "mem:graph:name-index") nameIndex.delete(key);
+      if (bucket === "mem:graph:membership") membership.delete(key);
+    }
+  };
+
+  const survivingOwners = buildNameIndexOwnerMap([keepNode]);
+  await releaseDeletedNodesNameIndexKeys(engine, [dupNode, soleNode], survivingOwners);
+
+  // Shared canonical key must be re-pointed to surviving keepNode, NOT deleted
+  assert.equal(nameIndex.get("concept|touch bar"), "gn_keep");
+  assert.equal(nameIndex.get("concept|Touch Bar"), "gn_keep");
+  // Deleted node's unique raw key and sole node's both keys + memberships must be cleaned
+  assert.equal(nameIndex.has("concept|TOUCH BAR"), false);
+  assert.equal(nameIndex.has("concept|unique thing"), false);
+  assert.equal(nameIndex.has("concept|Unique Thing"), false);
+  assert.equal(membership.has(JSON.stringify(["mem:graph:name-index", "concept|TOUCH BAR"])), false);
+  assert.equal(membership.has(JSON.stringify(["mem:graph:name-index", "concept|unique thing"])), false);
+  assert.equal(membership.has(JSON.stringify(["mem:graph:name-index", "concept|Unique Thing"])), false);
+
+  // Case-only rename keeps canonical key and updates raw key cleanly
+  const renamedKeep = { ...keepNode, name: "TouchBar" };
+  await updateNodeNameIndexKeys(engine, keepNode, renamedKeep, survivingOwners);
+  assert.equal(nameIndex.has("concept|touch bar"), false);
+  assert.equal(nameIndex.has("concept|Touch Bar"), false);
+  assert.equal(nameIndex.get("concept|touchbar"), "gn_keep");
+  assert.equal(nameIndex.get("concept|TouchBar"), "gn_keep");
 });

@@ -51,6 +51,19 @@ import {
   rebuildSnapshotFromKv
 } from "./edge-compactor.mjs";
 import {
+  normalizeEntityKeyName,
+  isProjectGraphScoped,
+  formatGraphProjectPrefix,
+  canonicalNameIndexKey,
+  rawNameIndexKey,
+  activeNameIndexKeysForNode,
+  expectedNameIndexKeysForNode,
+  expectedEdgeKeysForEdge,
+  buildNameIndexOwnerMap,
+  releaseNodeNameIndexKeys,
+  releaseDeletedNodesNameIndexKeys,
+  setNodeNameIndexKeys,
+  updateNodeNameIndexKeys,
   findSemanticDuplicateCandidates,
   applySemanticMergePlan,
   buildSemanticLinkBatch,
@@ -932,18 +945,22 @@ function createApplyRetrievalRecord({ kvGet, kvSet, kvDelete }) {
   };
 }
 
-async function deleteNodeMembershipKeys(engine, node) {
+async function deleteNodeMembershipKeys(engine, node, { skipNameIndex = false } = {}) {
   if (!node || !node.id || typeof engine?.kvDelete !== "function") return;
-  await Promise.all([
+  const ops = [
     engine.kvDelete("mem:graph:membership", membershipKey("adjacency", node.id)).catch(() => {}),
-    engine
-      .kvDelete(
-        "mem:graph:membership",
-        membershipKey("mem:graph:name-index", `${node.type}|${node.name}`)
-      )
-      .catch(() => {}),
     engine.kvDelete("mem:graph:membership", node.id).catch(() => {})
-  ]);
+  ];
+  if (!skipNameIndex) {
+    for (const key of activeNameIndexKeysForNode(node)) {
+      ops.push(
+        engine
+          .kvDelete("mem:graph:membership", membershipKey("mem:graph:name-index", key))
+          .catch(() => {})
+      );
+    }
+  }
+  await Promise.all(ops);
 }
 
 function postingsOf(schema, kind, row) {
@@ -1961,6 +1978,7 @@ async function executeDeduplication(engine, precomputedAudit = null) {
 
   let control = await engine.kvGet("mem:graph:retrieval-control", "current");
   const nodeById = new Map(allNodes.map((n) => [n.id, n]));
+  const nameIndexOwners = buildNameIndexOwnerMap(allNodes);
   const graveyardBatch = [];
 
   let mergedDuplicateNodesCount = 0;
@@ -1986,14 +2004,15 @@ async function executeDeduplication(engine, precomputedAudit = null) {
     const newName = item.newName;
     if (oldName === newName) continue;
 
-    await engine.kvDelete("mem:graph:name-index", `${node.type}|${oldName}`);
     const updatedNode = {
       ...node,
       name: newName,
       updatedAt: new Date().toISOString()
     };
-    await engine.kvSet("mem:graph:nodes", node.id, updatedNode);
-    await engine.kvSet("mem:graph:name-index", `${node.type}|${newName}`, node.id);
+    await Promise.all([
+      engine.kvSet("mem:graph:nodes", node.id, updatedNode),
+      updateNodeNameIndexKeys(engine, node, updatedNode, nameIndexOwners)
+    ]);
     const { next } = await engine.applyRetrievalRecord(
       control,
       "node",
@@ -2129,20 +2148,14 @@ async function executeDeduplication(engine, precomputedAudit = null) {
       await Promise.all([
         engine.kvDelete("mem:graph:nodes", dup.id),
         engine.kvDelete("mem:graph:node-degree", dup.id),
-        engine.kvDelete("mem:graph:name-index", `${dup.type}|${dup.name}`),
-        deleteNodeMembershipKeys(engine, dup)
+        releaseNodeNameIndexKeys(engine, dup, nameIndexOwners),
+        deleteNodeMembershipKeys(engine, dup, { skipNameIndex: true })
       ]);
       nodeById.delete(dup.id);
       mergedDuplicateNodesCount += 1;
     }
 
     // Update Canonical Node (name + merged observations + occurrences)
-    if (canonical.name !== canonicalName) {
-      await engine.kvDelete(
-        "mem:graph:name-index",
-        `${canonical.type}|${canonical.name}`
-      );
-    }
     const updatedCanonical = {
       ...canonical,
       name: canonicalName,
@@ -2155,11 +2168,7 @@ async function executeDeduplication(engine, precomputedAudit = null) {
     };
     await Promise.all([
       engine.kvSet("mem:graph:nodes", canonical.id, updatedCanonical),
-      engine.kvSet(
-        "mem:graph:name-index",
-        `${updatedCanonical.type}|${updatedCanonical.name}`,
-        canonical.id
-      )
+      updateNodeNameIndexKeys(engine, canonical, updatedCanonical, nameIndexOwners)
     ]);
     const { next } = await engine.applyRetrievalRecord(
       control,
@@ -2244,6 +2253,7 @@ async function runRename(args) {
 
     const newType = requestedType || sourceNode.type;
     let control = await engine.kvGet("mem:graph:retrieval-control", "current");
+    const nameIndexOwners = buildNameIndexOwnerMap(allNodes);
 
     // Check if another node already has (newType, newName)
     const existingTarget = allNodes.find(
@@ -2350,20 +2360,11 @@ async function runRename(args) {
       await Promise.all([
         engine.kvDelete("mem:graph:nodes", sourceNode.id),
         engine.kvDelete("mem:graph:node-degree", sourceNode.id),
-        engine.kvDelete(
-          "mem:graph:name-index",
-          `${sourceNode.type}|${sourceNode.name}`
-        ),
-        deleteNodeMembershipKeys(engine, sourceNode)
+        releaseNodeNameIndexKeys(engine, sourceNode, nameIndexOwners),
+        deleteNodeMembershipKeys(engine, sourceNode, { skipNameIndex: true })
       ]);
 
       // Update existingTarget (bounded <= 24 observation IDs to stay under MAX_POSTINGS=192)
-      if (existingTarget.name !== newName) {
-        await engine.kvDelete(
-          "mem:graph:name-index",
-          `${existingTarget.type}|${existingTarget.name}`
-        );
-      }
       const mergedObs = Array.from(
         new Set([
           ...(existingTarget.sourceObservationIds || []),
@@ -2384,11 +2385,7 @@ async function runRename(args) {
       };
       await Promise.all([
         engine.kvSet("mem:graph:nodes", existingTarget.id, updatedTarget),
-        engine.kvSet(
-          "mem:graph:name-index",
-          `${updatedTarget.type}|${updatedTarget.name}`,
-          existingTarget.id
-        )
+        updateNodeNameIndexKeys(engine, existingTarget, updatedTarget, nameIndexOwners)
       ]);
       const { next: afterTarget } = await engine.applyRetrievalRecord(
         control,
@@ -2434,7 +2431,6 @@ async function runRename(args) {
     // Standard 5-Layer Atomic In-Place Rename
     const oldName = sourceNode.name;
     const oldType = sourceNode.type;
-    await engine.kvDelete("mem:graph:name-index", `${oldType}|${oldName}`);
 
     const updatedNode = {
       ...sourceNode,
@@ -2445,7 +2441,7 @@ async function runRename(args) {
 
     await Promise.all([
       engine.kvSet("mem:graph:nodes", sourceNode.id, updatedNode),
-      engine.kvSet("mem:graph:name-index", `${newType}|${newName}`, sourceNode.id)
+      updateNodeNameIndexKeys(engine, sourceNode, updatedNode, nameIndexOwners)
     ]);
 
     const { next, writesCount } = await engine.applyRetrievalRecord(
@@ -2559,17 +2555,20 @@ async function deleteNodesAcross5Layers(engine, targetIds, reason = "manual_dele
   }
 
   // 4. Delete canonical nodes, degrees, name-index & graph membership
+  const survivingNameOwners = buildNameIndexOwnerMap(
+    allNodes.filter((n) => !matchedNodeIds.has(n.id))
+  );
   for (let i = 0; i < matchedNodes.length; i += 20) {
     const chunk = matchedNodes.slice(i, i + 20);
     await Promise.all(
       chunk.flatMap((node) => [
         engine.kvDelete("mem:graph:nodes", node.id),
         engine.kvDelete("mem:graph:node-degree", node.id),
-        engine.kvDelete("mem:graph:name-index", `${node.type}|${node.name}`),
-        deleteNodeMembershipKeys(engine, node)
+        deleteNodeMembershipKeys(engine, node, { skipNameIndex: true })
       ])
     );
   }
+  await releaseDeletedNodesNameIndexKeys(engine, matchedNodes, survivingNameOwners);
 
   for (const nodeId of matchedNodeIds) {
     await Promise.all([
@@ -2886,7 +2885,7 @@ async function restoreGraveyardEntries(deps = {}, query = "--list", options = {}
         const node = entry.node;
         await Promise.all([
           engine.kvSet("mem:graph:nodes", node.id, node),
-          engine.kvSet("mem:graph:name-index", `${node.type}|${node.name}`, node.id)
+          setNodeNameIndexKeys(engine, node)
         ]);
         const { next } = await engine.applyRetrievalRecord(control, "node", node.id, node);
         control = next;
@@ -3175,12 +3174,19 @@ async function reclaimDeadRetrievalAndOrphanKeys(engine, options = {}) {
 
   const liveNodeIds = new Set(allNodes.map((n) => n.id));
   const liveEdgeIds = new Set(allEdges.map((e) => e.id));
-  const expectedNameIndexKeys = new Set(allNodes.map((n) => `${n.type}|${n.name}`));
-  const expectedEdgeKeys = new Set(
-    allEdges
-      .filter((e) => e.isLatest !== false)
-      .map((e) => `${e.sourceNodeId}|${e.targetNodeId}|${e.type}`)
-  );
+  const expectedNameIndexKeys = new Set();
+  for (const n of allNodes) {
+    for (const key of expectedNameIndexKeysForNode(n)) {
+      expectedNameIndexKeys.add(key);
+    }
+  }
+  const expectedEdgeKeys = new Set();
+  for (const e of allEdges) {
+    if (e.isLatest === false) continue;
+    for (const key of expectedEdgeKeysForEdge(e)) {
+      expectedEdgeKeys.add(key);
+    }
+  }
 
   const hotEntries = readGraveyard(graveyardPath);
   const archiveEntries = includeArchives
@@ -7384,6 +7390,19 @@ export {
   rootKey,
   entryKey,
   membershipKey,
+  normalizeEntityKeyName,
+  isProjectGraphScoped,
+  formatGraphProjectPrefix,
+  canonicalNameIndexKey,
+  rawNameIndexKey,
+  activeNameIndexKeysForNode,
+  expectedNameIndexKeysForNode,
+  expectedEdgeKeysForEdge,
+  buildNameIndexOwnerMap,
+  releaseNodeNameIndexKeys,
+  releaseDeletedNodesNameIndexKeys,
+  setNodeNameIndexKeys,
+  updateNodeNameIndexKeys,
   listScopeWithFallback,
   RETRIEVAL_DATA_SHARD_COUNT,
   isGraphScope,
